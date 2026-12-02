@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private let accentColor = Color(red: 0.15, green: 0.40, blue: 0.95)
+private let localScribeAccent = Color(red: 0.15, green: 0.40, blue: 0.95)
 
 @MainActor
 struct ContentView: View {
@@ -21,7 +21,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 30)).foregroundStyle(accentColor)
+                        .font(.system(size: 30)).foregroundStyle(localScribeAccent)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("LocalScribe").font(.headline)
                         Text("音声を、このMacで文字に").font(.caption).foregroundStyle(.secondary)
@@ -77,7 +77,7 @@ struct ContentView: View {
                 }
                 Divider()
                 HStack(spacing: 8) {
-                    Circle().fill(model.activity == .recording ? .red : accentColor).frame(width: 6, height: 6)
+                    Circle().fill(model.activity == .recording ? .red : localScribeAccent).frame(width: 6, height: 6)
                     Text(model.statusMessage).lineLimit(2)
                     Spacer()
                     Text("LOCAL · v0.1.0").tracking(1.1)
@@ -86,7 +86,7 @@ struct ContentView: View {
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .tint(accentColor)
+        .tint(localScribeAccent)
         .sheet(isPresented: $model.showingSettings) { SettingsView(preferences: preferences, isBusy: model.isBusy) }
     }
 
@@ -159,7 +159,7 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 16) {
-                AudioLevelMeter(label: "システム音声", level: model.systemLevel, color: accentColor)
+                AudioLevelMeter(label: "システム音声", level: model.systemLevel, color: localScribeAccent)
                 if model.includeMicrophone {
                     AudioLevelMeter(label: "マイク", level: model.microphoneLevel, color: .teal)
                 }
@@ -253,7 +253,7 @@ struct ContentView: View {
             if model.transcript.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: model.activity == .transcribing ? "text.magnifyingglass" : "text.bubble")
-                        .font(.system(size: 32)).foregroundStyle(accentColor.opacity(0.65))
+                        .font(.system(size: 32)).foregroundStyle(localScribeAccent.opacity(0.65))
                     Text(model.activity == .transcribing ? "このMacで文字起こし中" : "文字起こし結果がここに表示されます")
                         .font(.subheadline.weight(.medium))
                     Text(model.activity == .transcribing
@@ -274,7 +274,7 @@ struct ContentView: View {
 
     private var setupCard: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "shippingbox").font(.title2).foregroundStyle(accentColor)
+            Image(systemName: "shippingbox").font(.title2).foregroundStyle(localScribeAccent)
             VStack(alignment: .leading, spacing: 5) {
                 Text("文字起こし環境の設定が必要です").font(.subheadline.weight(.semibold))
                 Text("Setup.commandでエンジンとモデルを準備してください。録音だけなら先に使えます。")
@@ -283,7 +283,7 @@ struct ContentView: View {
             Spacer()
             Button("設定を確認") { model.showingSettings = true }
         }
-        .padding(16).background(accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+        .padding(16).background(localScribeAccent.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -309,7 +309,7 @@ private struct SessionRow: View {
                 Text(durationLabel(session.durationSeconds)).monospacedDigit()
             }.font(.caption2).foregroundStyle(.secondary)
             Text(session.status.label).font(.caption2)
-                .foregroundStyle(session.status == .completed ? accentColor : .secondary)
+                .foregroundStyle(session.status == .completed ? localScribeAccent : .secondary)
         }.padding(.vertical, 7)
     }
 }
