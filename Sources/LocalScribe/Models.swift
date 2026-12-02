@@ -1,0 +1,116 @@
+import Combine
+import Foundation
+
+enum SessionStatus: String, Codable {
+    case recording, recorded, transcribing, completed, interrupted, failed
+
+    var label: String {
+        switch self {
+        case .recording: return "録音中"
+        case .recorded: return "録音済み"
+        case .transcribing: return "文字起こし中"
+        case .completed: return "完了"
+        case .interrupted: return "中断"
+        case .failed: return "要確認"
+        }
+    }
+}
+
+struct SessionTrack: Codable, Equatable {
+    var source: String
+    var filename: String
+    var offsetSeconds: Double
+    var durationSeconds: Double
+}
+
+struct RecordingSession: Identifiable, Codable, Equatable {
+    var id: UUID
+    var title: String
+    var createdAt: Date
+    var durationSeconds: Double
+    var captureTarget: String
+    var includesMicrophone: Bool
+    var status: SessionStatus
+    var tracks: [SessionTrack]
+    var warnings: [String]
+    var lastError: String?
+}
+
+enum AppPaths {
+    static var support: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/LocalScribe", isDirectory: true)
+    }
+    static var recordings: URL { support.appendingPathComponent("Recordings", isDirectory: true) }
+    static var defaultExecutable: URL {
+        support.appendingPathComponent("runtime/whisper.cpp/build/bin/whisper-cli")
+    }
+    static var defaultModel: URL { support.appendingPathComponent("models/ggml-small.bin") }
+
+    static func expandedURL(_ path: String) -> URL {
+        URL(fileURLWithPath: (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath)
+    }
+}
+
+@MainActor
+final class AppPreferences: ObservableObject {
+    @Published var executablePath: String {
+        didSet { UserDefaults.standard.set(executablePath, forKey: "executablePath") }
+    }
+    @Published var modelPath: String {
+        didSet { UserDefaults.standard.set(modelPath, forKey: "modelPath") }
+    }
+    @Published var language: String {
+        didSet { UserDefaults.standard.set(language, forKey: "language") }
+    }
+    @Published var useGPU: Bool {
+        didSet { UserDefaults.standard.set(useGPU, forKey: "useGPU") }
+    }
+    @Published var transcribeAfterRecording: Bool {
+        didSet { UserDefaults.standard.set(transcribeAfterRecording, forKey: "transcribeAfterRecording") }
+    }
+
+    init() {
+        let defaults = UserDefaults.standard
+        executablePath = defaults.string(forKey: "executablePath") ?? AppPaths.defaultExecutable.path
+        modelPath = defaults.string(forKey: "modelPath") ?? AppPaths.defaultModel.path
+        language = defaults.string(forKey: "language") ?? "ja"
+        useGPU = defaults.object(forKey: "useGPU") as? Bool ?? true
+        transcribeAfterRecording = defaults.object(forKey: "transcribeAfterRecording") as? Bool ?? true
+    }
+
+    var executableURL: URL { AppPaths.expandedURL(executablePath) }
+    var modelURL: URL { AppPaths.expandedURL(modelPath) }
+    var executableExists: Bool {
+        FileManager.default.isExecutableFile(atPath: executableURL.path)
+    }
+    var modelExists: Bool {
+        let values = try? modelURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        return values?.isRegularFile == true && (values?.fileSize ?? 0) > 1_000_000
+    }
+    var isReady: Bool { executableExists && modelExists }
+
+    func restoreDefaults() {
+        executablePath = AppPaths.defaultExecutable.path
+        modelPath = AppPaths.defaultModel.path
+        language = "ja"
+        useGPU = true
+        transcribeAfterRecording = true
+    }
+}
+
+func sourceLabel(_ source: String) -> String {
+    switch source {
+    case "system": return "システム音声"
+    case "microphone": return "マイク"
+    default: return source
+    }
+}
+
+func durationLabel(_ seconds: Double) -> String {
+    let whole = Int(max(0, seconds.isFinite ? seconds : 0).rounded(.down))
+    if whole >= 3_600 {
+        return String(format: "%d:%02d:%02d", whole / 3_600, (whole / 60) % 60, whole % 60)
+    }
+    return String(format: "%02d:%02d", whole / 60, whole % 60)
+}
