@@ -8,6 +8,7 @@ struct ContentView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var preferences: AppPreferences
     @State private var search = ""
+    @State private var pendingDeletion: RecordingSession?
 
     private var visibleSessions: [RecordingSession] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,7 +50,14 @@ struct ContentView: View {
                 } else {
                     List(selection: $model.selectedSessionID) {
                         ForEach(visibleSessions) { session in
-                            SessionRow(session: session).tag(session.id)
+                            SessionRow(session: session)
+                                .tag(session.id)
+                                .contextMenu {
+                                    Button(role: .destructive) { pendingDeletion = session } label: {
+                                        Label("録音を削除…", systemImage: "trash")
+                                    }
+                                    .disabled(model.isBusy)
+                                }
                         }
                     }
                     .listStyle(.sidebar)
@@ -80,13 +88,21 @@ struct ContentView: View {
                     Circle().fill(model.activity == .recording ? .red : localScribeAccent).frame(width: 6, height: 6)
                     Text(model.statusMessage).lineLimit(2)
                     Spacer()
-                    Text("LOCAL · v0.1.0").tracking(1.1)
+                    Text("LOCAL · v0.2.0").tracking(1.1)
                 }
                 .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.vertical, 12)
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .tint(localScribeAccent)
+        .alert(item: $pendingDeletion) { session in
+            Alert(
+                title: Text("「\(session.title)」を削除しますか？"),
+                message: Text("\(session.createdAt.formatted(date: .abbreviated, time: .shortened))・\(durationLabel(session.durationSeconds))\n音声と文字起こしを含む録音フォルダ全体をゴミ箱に移します。別の場所に書き出したファイルは残ります。"),
+                primaryButton: .destructive(Text("ゴミ箱に移す")) { model.trashRecording(id: session.id) },
+                secondaryButton: .cancel(Text("キャンセル"))
+            )
+        }
         .sheet(isPresented: $model.showingSettings) { SettingsView(preferences: preferences, isBusy: model.isBusy) }
     }
 
@@ -209,9 +225,15 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                if model.selectedSession != nil {
+                if let session = model.selectedSession {
                     Button { model.showRecordingFolder() } label: { Image(systemName: "folder") }
                         .help("保存先を開く")
+                    Button(role: .destructive) { pendingDeletion = session } label: {
+                        Image(systemName: "trash")
+                    }
+                    .help("録音を削除…")
+                    .accessibilityLabel("録音を削除")
+                    .disabled(model.isBusy)
                 }
             }
 
@@ -224,18 +246,17 @@ struct ContentView: View {
                         }.disabled(model.isBusy).controlSize(.small)
                     }
                     Spacer(minLength: 0)
-                    if model.activity == .transcribing {
+                    if model.activity == .exportingMP3 {
+                        ProgressView().controlSize(.small)
+                        Text("MP3を保存中…").font(.caption)
+                    } else if model.activity == .transcribing {
                         ProgressView().controlSize(.small)
                         Button("中止") { model.cancelTranscription() }
                     } else {
                         Button(model.transcript.isEmpty ? "文字起こし" : "再実行") { model.transcribeSelected() }
                             .disabled(!model.canTranscribe)
                     }
-                    Menu("書き出す") {
-                        Button("テキスト（.txt）") { model.exportTranscript(extension: "txt") }
-                        Button("字幕（.srt）") { model.exportTranscript(extension: "srt") }
-                        Button("区間データ（.json）") { model.exportTranscript(extension: "json") }
-                    }.disabled(model.transcript.isEmpty || model.isBusy)
+                    exportMenu(for: session)
                     Button { model.copyTranscript() } label: { Image(systemName: "doc.on.doc") }
                         .help("文字起こしをコピー").disabled(model.transcript.isEmpty)
                 }
@@ -270,6 +291,29 @@ struct ContentView: View {
         .padding(20)
         .background(.background, in: RoundedRectangle(cornerRadius: 15))
         .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Color.primary.opacity(0.07)))
+    }
+
+    private func exportMenu(for session: RecordingSession) -> some View {
+        Menu("書き出す") {
+            if session.tracks.count > 1 {
+                Button("MP3で保存（システム音声＋マイク）…") { model.exportMP3() }
+                ForEach(session.tracks, id: \.source) { track in
+                    Button("MP3で保存（\(sourceLabel(track.source))のみ）…") {
+                        model.exportMP3(source: track.source)
+                    }
+                }
+            } else {
+                Button("MP3で保存…") { model.exportMP3() }.disabled(session.tracks.isEmpty)
+            }
+            Divider()
+            Group {
+                Button("テキスト（.txt）") { model.exportTranscript(extension: "txt") }
+                Button("字幕（.srt）") { model.exportTranscript(extension: "srt") }
+                Button("区間データ（.json）") { model.exportTranscript(extension: "json") }
+            }
+            .disabled(model.transcript.isEmpty)
+        }
+        .disabled(model.isBusy || (session.tracks.isEmpty && model.transcript.isEmpty))
     }
 
     private var setupCard: some View {

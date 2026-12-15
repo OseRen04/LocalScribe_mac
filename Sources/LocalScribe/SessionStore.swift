@@ -5,6 +5,7 @@ import TranscriptCore
 /// One directory per recording; atomic metadata and transcript writes leave raw audio intact.
 final class SessionStore {
     let root: URL
+    private let moveToTrash: (URL) throws -> Void
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -17,10 +18,60 @@ final class SessionStore {
         return decoder
     }()
 
-    init(root: URL = AppPaths.recordings) { self.root = root }
+    init(root: URL = AppPaths.recordings, moveToTrash: @escaping (URL) throws -> Void = {
+        try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+    }) {
+        self.root = root
+        self.moveToTrash = moveToTrash
+    }
 
     func directory(for id: UUID) -> URL {
         root.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    private func isSessionDirectory(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return values?.isDirectory == true && values?.isSymbolicLink == false
+    }
+
+    private func isRegularFile(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        return values?.isRegularFile == true && values?.isSymbolicLink == false
+    }
+
+    func trash(_ id: UUID) throws {
+        let folder = directory(for: id)
+        let metadata = folder.appendingPathComponent("session.json")
+        // Recheck at confirmation time, since the folder is also accessible in Finder.
+        guard isSessionDirectory(folder), isRegularFile(metadata),
+              try decoder.decode(RecordingSession.self, from: Data(contentsOf: metadata)).id == id
+        else { throw StoreError.invalidFolder }
+        try moveToTrash(folder)
+    }
+
+    func mp3Inputs(for session: RecordingSession, source: String? = nil) throws -> [MP3Exporter.Input] {
+        let tracks = session.tracks.filter { source == nil || $0.source == source }
+        guard !tracks.isEmpty, Set(tracks.map(\.source)).count == tracks.count,
+              isSessionDirectory(directory(for: session.id)) else { throw StoreError.invalidAudio }
+        // Never silently drop a missing track from a requested mix.
+        return try tracks.map { track in
+            guard ["system", "microphone"].contains(track.source),
+                  track.filename == "\(track.source).wav",
+                  let url = playableURL(for: track, in: session.id), isRegularFile(url)
+            else { throw StoreError.invalidAudio }
+            return MP3Exporter.Input(url: url, offsetSeconds: track.offsetSeconds)
+        }
+    }
+
+    private enum StoreError: LocalizedError {
+        case invalidFolder, invalidAudio
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidFolder: return "録音フォルダと履歴の対応を確認できません。"
+            case .invalidAudio: return "録音ファイルを確認できません。保存先のWAVを確認してください。"
+            }
+        }
     }
 
     func save(_ session: RecordingSession) throws {
@@ -38,7 +89,7 @@ final class SessionStore {
         var sessions: [RecordingSession] = []
         var warnings: [String] = []
         for directory in directories {
-            guard (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            guard isSessionDirectory(directory) else { continue }
             let metadataURL = directory.appendingPathComponent("session.json")
             guard FileManager.default.fileExists(atPath: metadataURL.path) else { continue }
             do {

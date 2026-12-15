@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class AppModel: ObservableObject {
-    enum Activity { case idle, starting, recording, stopping, transcribing }
+    enum Activity { case idle, starting, recording, stopping, transcribing, exportingMP3 }
 
     @Published private(set) var activity: Activity = .idle
     @Published private(set) var operationPending = false
@@ -33,7 +33,7 @@ final class AppModel: ObservableObject {
     @Published var showingSettings = false
 
     let preferences = AppPreferences()
-    let store = SessionStore()
+    let store: SessionStore
     private let capture = AudioCaptureService()
     private let transcriber = TranscriptionService()
     private var activeSessionID: UUID?
@@ -53,7 +53,8 @@ final class AppModel: ObservableObject {
         return applications.first { $0.id == applicationID }?.name ?? "選択したアプリ"
     }
 
-    init() {
+    init(store: SessionStore = SessionStore()) {
+        self.store = store
         capture.onLevel = { [weak self] source, level in
             if source == "system" { self?.systemLevel = level }
             if source == "microphone" { self?.microphoneLevel = level }
@@ -295,6 +296,57 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func trashRecording(id: UUID) {
+        guard !isBusy, !isTerminating, let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        let wasSelected = selectedSessionID == id
+        if wasSelected { stopPlayback() }
+        do {
+            try store.trash(id)
+            sessions.remove(at: index)
+            if wasSelected {
+                selectedSessionID = sessions.isEmpty ? nil : sessions[min(index, sessions.count - 1)].id
+            }
+            errorMessage = nil
+            statusMessage = "録音フォルダをゴミ箱に移しました"
+        } catch {
+            errorMessage = "ゴミ箱に移せませんでした。\n\(error.localizedDescription)"
+        }
+    }
+
+    func exportMP3(source: String? = nil) {
+        guard !isBusy, !isTerminating, let session = selectedSession, !session.tracks.isEmpty else { return }
+        guard let executable = AppPaths.ffmpeg else {
+            errorMessage = "MP3の保存にはFFmpegが必要です。ターミナルで brew install ffmpeg を実行してから、もう一度お試しください。"
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "MP3で保存"
+        panel.allowedContentTypes = [.mp3]
+        panel.canCreateDirectories = true
+        let suffix = source.map { " - \(sourceLabel($0))" } ?? ""
+        panel.nameFieldStringValue = "\(session.exportTitle)\(suffix).mp3"
+        guard panel.runModal() == .OK, let destination = panel.url,
+              !isBusy, !isTerminating, selectedSessionID == session.id else { return }
+
+        stopPlayback()
+        errorMessage = nil
+        activity = .exportingMP3
+        statusMessage = "MP3に変換しています…"
+        scheduleOperation {
+            defer { self.activity = .idle }
+            do {
+                let inputs = try self.store.mp3Inputs(for: session, source: source)
+                try await Task.detached(priority: .userInitiated) {
+                    try MP3Exporter.export(inputs: inputs, to: destination, executable: executable)
+                }.value
+                self.statusMessage = "MP3を保存しました · \(destination.lastPathComponent)"
+            } catch {
+                self.statusMessage = "MP3を保存できませんでした"
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     func copyTranscript() {
         guard !transcript.isEmpty else { return }
         NSPasteboard.general.clearContents()
@@ -308,9 +360,7 @@ final class AppModel: ObservableObject {
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         let panel = NSSavePanel()
         panel.title = "文字起こしを書き出す"
-        let safeTitle = session.title.replacingOccurrences(of: "/", with: "-")
-                                     .replacingOccurrences(of: ":", with: "-")
-        panel.nameFieldStringValue = "\(safeTitle).\(ext)"
+        panel.nameFieldStringValue = "\(session.exportTitle).\(ext)"
         if let type = UTType(filenameExtension: ext) { panel.allowedContentTypes = [type] }
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {

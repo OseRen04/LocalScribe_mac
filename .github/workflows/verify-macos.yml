@@ -1,0 +1,19 @@
+name: LocalScribe macOS check
+on:
+  push:
+    branches: [verify/localscribe-0.2.0]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: command -v ffmpeg || brew install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+      - run: swift test
+      - run: swift build -c release --product LocalScribe
