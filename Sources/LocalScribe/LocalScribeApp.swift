@@ -38,10 +38,16 @@ final class LocalScribeAppDelegate: NSObject, NSApplicationDelegate {
         guard let model, model.isBusy else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "処理を終了してアプリを閉じますか？"
-        alert.informativeText = model.activity == .transcribing
-            ? "文字起こしを中止します。録音済みの音声は残ります。"
-            : "録音を停止して、取得済みの音声を保存します。"
-        alert.addButton(withTitle: "処理を終了して閉じる")
+        switch model.activity {
+        case .exportingMP3:
+            alert.messageText = "MP3の保存が終わったらアプリを閉じますか？"
+            alert.informativeText = "保存が終わるまでアプリを開いたままにします。"
+        case .transcribing:
+            alert.informativeText = "文字起こしを中止します。録音済みの音声は残ります。"
+        default:
+            alert.informativeText = "録音を停止して、取得済みの音声を保存します。"
+        }
+        alert.addButton(withTitle: model.activity == .exportingMP3 ? "保存後に閉じる" : "処理を終了して閉じる")
         alert.addButton(withTitle: "続ける")
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         Task {

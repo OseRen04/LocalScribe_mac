@@ -34,6 +34,10 @@ struct RecordingSession: Identifiable, Codable, Equatable {
     var tracks: [SessionTrack]
     var warnings: [String]
     var lastError: String?
+
+    var exportTitle: String {
+        title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+    }
 }
 
 enum AppPaths {
@@ -46,6 +50,12 @@ enum AppPaths {
         support.appendingPathComponent("runtime/whisper.cpp/build/bin/whisper-cli")
     }
     static var defaultModel: URL { support.appendingPathComponent("models/ggml-small.bin") }
+    static var ffmpeg: URL? {
+        // Finder launches do not inherit the user's shell PATH.
+        ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+    }
 
     static func expandedURL(_ path: String) -> URL {
         URL(fileURLWithPath: (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath)

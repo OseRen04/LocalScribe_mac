@@ -22,7 +22,8 @@ let package = Package(
                 .linkedFramework("CoreMedia")
             ]
         ),
-        .testTarget(name: "TranscriptCoreTests", dependencies: ["TranscriptCore"])
+        .testTarget(name: "TranscriptCoreTests", dependencies: ["TranscriptCore"]),
+        .testTarget(name: "LocalScribeTests", dependencies: ["LocalScribe"])
     ],
     swiftLanguageVersions: [.v5]
 )

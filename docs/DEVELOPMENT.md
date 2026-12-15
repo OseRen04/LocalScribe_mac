@@ -8,6 +8,12 @@ SwiftUI の GUI、ScreenCaptureKit のシステム音声取得、AVAudioEngine �
 
 GUI は Swift Package の `LocalScribe` 実行ターゲットです。macOS の権限要求をアプリとして扱わせるため、通常利用では裸の `swift run` ではなく `.app` バンドルから起動してください。`Info.plist` に画面・システム音声とマイクの利用目的を含めています。システム音声の取得には ScreenCaptureKit に対する macOS の収録許可が必要です。
 
+## 録音の削除と MP3 保存
+
+削除時には確認画面に表示した録音の UUID を使い、フォルダと `session.json` の ID を確認します。`FileManager.trashItem` が成功した後にだけ一覧から除外します。失敗時に完全削除へ切り替える処理はありません。録音・文字起こし・MP3 保存は同時に実行できず、処理中の削除も無効です。
+
+`SessionStore` は選択した音源に対応する WAV を検証します。`MP3Exporter` はローカルの FFmpeg をバックグラウンドで実行します。アプリが保存する WAV は無音区間を含む共通の時間軸を持つので、追加の補正には記録済みのオフセットだけを使います。2 音源の合成には `amix`、MP3 の生成には `libmp3lame` を使います。保存先と同じディレクトリに一時領域を作成し、変換成功後に `rename` で置き換えます。
+
 ## 依存関係の固定
 
 | 対象 | 固定値 |
@@ -35,11 +41,11 @@ whisper.cpp は静的ライブラリと埋め込み Metal ソースでビルド�
 
 開発者向けのローカル利用を想定しています。ad-hoc 署名は Developer ID の代わりになる配布資格ではなく、他者に配布する際の Gatekeeper の扱いを保証しません。署名と権限の関係は OS のバージョンに依存するため、更新後も受け入れ確認が必要です。
 
-## この作成環境での検証限界
+## テスト
 
-作成環境は Linux です。macOS SDK、Xcode、Mac の音声入出力デバイスを使ったビルド・実行確認は行えていません。
+macOS で `swift test` と `swift build -c release --product LocalScribe` を実行します。FFmpeg が見つからない場合、MP3 を生成して再度デコードするテストはスキップされます。全項目の確認には `brew install ffmpeg` などで FFmpeg を導入してください。
 
-Linux で実行済みの確認は、Swift全11ファイルのTree-sitterによる構文解析、シェル全5ファイルの `bash -n`、ShellCheck、plist の解析、両起動スクリプトの対象外OS拒否です。XCTestの8件はソースに含めていますが、Swiftコンパイラがないため未実行です。Swiftの型検査・リンク・実機起動も未実施です。これらの静的確認だけでは、ScreenCaptureKit、AVAudioEngine、SwiftUI、TCC 権限、Metal、ad-hoc 署名が実機で機能する証明になりません。実機の確認手順は [ACCEPTANCE.md](ACCEPTANCE.md) を使用してください。
+MP3 のテストでは合成音を使い、長さ、音の間隔、無音区間、変換失敗時の既存ファイルの保護を確認します。削除テストは一時フォルダ内で移動先を差し替え、利用者の録音やゴミ箱に触れません。権限ダイアログや実際の録音を含む確認は [ACCEPTANCE.md](ACCEPTANCE.md) に従います。
 
 ## 依存ライセンス
 
