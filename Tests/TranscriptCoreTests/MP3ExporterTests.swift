@@ -70,14 +70,22 @@ final class MP3ExporterTests: XCTestCase {
         let microphone = MP3Exporter.Input(url: second, offsetSeconds: 0.4)
         try MP3Exporter.export(inputs: [system], to: mp3, executable: executable)
         try run(["-f", "mp3", "-i", mp3.path, "-f", "u8", decoded.path])
-        XCTAssertEqual(try Data(contentsOf: decoded).count, 3_200)
+        // Some decoders retain 529 padding samples. Accept at most one 16 kHz
+        // MP3 frame of padding, never a shorter track or a shifted second tone.
+        let single = try Data(contentsOf: decoded)
+        XCTAssertTrue((3_200...3_776).contains(single.count), "Single: \(single.count) samples")
+        XCTAssertTrue(single.contains { abs(Int($0) - 128) > 4 })
 
         try MP3Exporter.export(inputs: [system, microphone], to: mp3, executable: executable)
         try run(["-f", "mp3", "-i", mp3.path, "-f", "u8", decoded.path])
         let samples = try Data(contentsOf: decoded)
         // 200 ms of tone, 200 ms of silence, and 200 ms of tone. Avoid codec transitions.
-        XCTAssertEqual(samples.count, 9_600)
-        guard samples.count == 9_600 else { return }
+        XCTAssertTrue((9_600...10_176).contains(samples.count), "Mix: \(samples.count) samples")
+        guard samples.count >= 9_600 else { return }
+        let firstOnset = try XCTUnwrap(samples.firstIndex { abs(Int($0) - 128) > 4 })
+        let secondOnset = try XCTUnwrap(samples[5_600...].firstIndex { abs(Int($0) - 128) > 4 })
+        XCTAssertLessThan(firstOnset, 576)
+        XCTAssertEqual(Double(secondOnset - firstOnset) / 16_000, 0.4, accuracy: 0.005)
         XCTAssertTrue(samples[800..<2_400].contains { abs(Int($0) - 128) > 4 })
         XCTAssertTrue(samples[4_000..<5_600].allSatisfy { abs(Int($0) - 128) <= 1 })
         XCTAssertTrue(samples[7_200..<8_800].contains { abs(Int($0) - 128) > 4 })

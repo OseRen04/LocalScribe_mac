@@ -17,3 +17,17 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
       - run: swift test
       - run: swift build -c release --product LocalScribe
+      - name: Check macOS Trash with a disposable recording folder
+        run: |
+          swift - <<'SWIFT'
+          import Foundation
+          let files = FileManager.default
+          let temp = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+          try files.createDirectory(at: temp, withIntermediateDirectories: false)
+          let audio = Data("test".utf8)
+          try audio.write(to: temp.appendingPathComponent("system.wav"))
+          var trashURL: NSURL?
+          try files.trashItem(at: temp, resultingItemURL: &trashURL)
+          let moved = try Data(contentsOf: (trashURL! as URL).appendingPathComponent("system.wav"))
+          precondition(audio == moved && !files.fileExists(atPath: temp.path))
+          SWIFT
