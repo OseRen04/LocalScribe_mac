@@ -19,10 +19,9 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var recordingTitle = ""
-    @Published var applicationID: Int32? = nil
+    @Published var target: CaptureTarget = .mac
     @Published var includeMicrophone = true
     @Published private(set) var applications: [CaptureApplication] = []
-    @Published private(set) var refreshingApplications = false
     @Published private(set) var transcript = ""
     @Published private(set) var systemLevel: Float = 0
     @Published private(set) var microphoneLevel: Float = 0
@@ -31,8 +30,6 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
     @Published private(set) var playingSource: String?
     @Published var showingSettings = false
-    @Published private(set) var backupCounts: [String: Int] = [:]
-    @Published private(set) var backupErrors: [String: String] = [:]
     private var recordingAssertion: NSObjectProtocol?
 
     let preferences = AppPreferences()
@@ -52,17 +49,23 @@ final class AppModel: ObservableObject {
         !isBusy && preferences.isReady && !(selectedSession?.tracks.isEmpty ?? true)
     }
     var selectedTargetName: String {
-        guard let applicationID else { return "Mac全体" }
-        return applications.first { $0.id == applicationID }?.name ?? "選択したアプリ"
+        switch target {
+        case .mac: return "Mac全体"
+        case .legacyMac: return "Mac全体（従来方式）"
+        case .application(let id): return applications.first { $0.id == id }?.name ?? "選択したアプリ"
+        }
+    }
+
+    var targetDescription: String {
+        switch target {
+        case .mac: return "Macの再生音を録音します。通知音も入ります。画面収録の許可は不要です。"
+        case .legacyMac: return "従来方式は画面収録の許可が必要です。通知音も入ります。映像は保存しません。"
+        case .application: return "アプリ指定は画面収録の許可が必要です。ブラウザでは全タブの音声が対象です。"
+        }
     }
 
     init(store: SessionStore = SessionStore()) {
         self.store = store
-        capture.onBackup = { [weak self] source, count, message in
-            guard let self, self.activeSessionID != nil else { return }
-            self.backupCounts[source] = count
-            if let message { self.backupErrors[source] = message }
-        }
         capture.onLevel = { [weak self] source, level in
             if source == "system" { self?.systemLevel = level }
             if source == "microphone" { self?.microphoneLevel = level }
@@ -88,24 +91,16 @@ final class AppModel: ObservableObject {
     }
 
     func refreshApplications() {
-        guard !refreshingApplications, !isBusy else { return }
-        refreshingApplications = true
-        Task {
-            defer { refreshingApplications = false }
-            do {
-                applications = try await capture.applications()
-                if let current = applicationID, !applications.contains(where: { $0.id == current }) {
-                    // Never silently fall back to recording all applications.
-                    errorMessage = "選択したアプリが終了しました。録音対象を選び直してください。"
-                }
-            } catch {
-                errorMessage = "アプリ一覧を取得できません。macOSの画面収録権限を確認してください。\n\(error.localizedDescription)"
-            }
+        guard !isBusy else { return }
+        applications = capture.applications()
+        if let current = target.applicationID, !applications.contains(where: { $0.id == current }) {
+            // Never silently fall back to recording all applications.
+            errorMessage = "選択したアプリが終了しました。録音対象を選び直してください。"
         }
     }
 
     func startRecording() {
-        guard !isBusy, !refreshingApplications, !isTerminating else { return }
+        guard !isBusy, !isTerminating else { return }
         scheduleOperation { await self.beginRecording() }
     }
 
@@ -143,7 +138,7 @@ final class AppModel: ObservableObject {
 
     private func beginRecording() async {
         guard activity == .idle, !isTerminating else { return }
-        if let applicationID, !applications.contains(where: { $0.id == applicationID }) {
+        if let applicationID = target.applicationID, !applications.contains(where: { $0.id == applicationID }) {
             errorMessage = "録音対象のアプリが見つかりません。一覧を更新して選び直してください。"
             return
         }
@@ -152,8 +147,6 @@ final class AppModel: ObservableObject {
         statusMessage = "録音の準備中…"
         errorMessage = nil
         startupFailure = nil
-        backupCounts = [:]
-        backupErrors = [:]
         let title = recordingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ja_JP")
@@ -165,20 +158,13 @@ final class AppModel: ObservableObject {
             tracks: [], warnings: [], lastError: nil
         )
         let folder = store.directory(for: session.id)
-        let backup = preferences.backupEnabled
-            ? (preferences.backupFolder.isEmpty
-                ? folder.appendingPathComponent("Backup", isDirectory: true)
-                : URL(fileURLWithPath: preferences.backupFolder, isDirectory: true)
-                    .appendingPathComponent(session.id.uuidString, isDirectory: true))
-            : nil
-        session.backupPath = backup?.path
         do {
-            try store.save(session)
-            replaceInMemory(session)
-            activeSessionID = session.id
-            selectedSessionID = session.id
-            try await capture.start(directory: folder, applicationID: applicationID,
-                                    includeMicrophone: includeMicrophone, backupDirectory: backup)
+            try await capture.start(directory: folder, target: target, includeMicrophone: includeMicrophone) {
+                try self.store.save(session)
+                self.replaceInMemory(session)
+                self.activeSessionID = session.id
+                self.selectedSessionID = session.id
+            }
             recordingAssertion = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled], reason: "LocalScribe 録音中")
             recordingStartedAt = Date()
@@ -188,12 +174,15 @@ final class AppModel: ObservableObject {
                 await finishRecording(autoTranscribe: false, failure: failure)
             }
         } catch {
-            // start() tears down partially initialized inputs. Keep the session and any files.
-            session.status = .failed
-            session.lastError = error.localizedDescription
-            session.tracks = store.recoverTracks(for: session.id)
-            session.durationSeconds = session.tracks.map(\.durationSeconds).max() ?? 0
-            persist(session)
+            // A rejected permission before prepareSession must not create an empty entry.
+            // Once the session exists, retain any partial WAVs for recovery.
+            if activeSessionID == session.id {
+                session.status = .failed
+                session.lastError = error.localizedDescription
+                session.tracks = store.recoverTracks(for: session.id)
+                session.durationSeconds = session.tracks.map(\.durationSeconds).max() ?? 0
+                persist(session)
+            }
             activity = .idle
             activeSessionID = nil
             recordingStartedAt = nil
@@ -385,7 +374,7 @@ final class AppModel: ObservableObject {
             return
         }
         let folder = NSOpenPanel()
-        folder.title = "3分ごとのWAVがあるフォルダを選択"
+        folder.title = "旧版の予備録音があるフォルダを選択"
         folder.canChooseDirectories = true
         folder.canChooseFiles = false
         folder.allowsMultipleSelection = false

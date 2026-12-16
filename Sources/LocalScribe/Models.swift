@@ -36,6 +36,7 @@ struct RecordingSession: Identifiable, Codable, Equatable {
     var lastError: String?
     // Optional so libraries from 0.1/0.2 can still be opened without migration.
     var savedMP3Path: String?
+    // Read-only compatibility with existing 0.3.0 recordings. Never set for new sessions.
     var backupPath: String?
 
     var exportTitle: String {
@@ -73,12 +74,6 @@ final class AppPreferences: ObservableObject {
     @Published var mp3Folder: String {
         didSet { UserDefaults.standard.set(mp3Folder, forKey: "mp3Folder") }
     }
-    @Published var backupEnabled: Bool {
-        didSet { UserDefaults.standard.set(backupEnabled, forKey: "backupEnabled") }
-    }
-    @Published var backupFolder: String {
-        didSet { UserDefaults.standard.set(backupFolder, forKey: "backupFolder") }
-    }
     @Published var executablePath: String {
         didSet { UserDefaults.standard.set(executablePath, forKey: "executablePath") }
     }
@@ -99,8 +94,6 @@ final class AppPreferences: ObservableObject {
         let defaults = UserDefaults.standard
         automaticMP3 = defaults.object(forKey: "automaticMP3") as? Bool ?? true
         mp3Folder = defaults.string(forKey: "mp3Folder") ?? ""
-        backupEnabled = defaults.object(forKey: "backupEnabled") as? Bool ?? true
-        backupFolder = defaults.string(forKey: "backupFolder") ?? ""
         executablePath = defaults.string(forKey: "executablePath") ?? AppPaths.defaultExecutable.path
         modelPath = defaults.string(forKey: "modelPath") ?? AppPaths.defaultModel.path
         language = defaults.string(forKey: "language") ?? "ja"
@@ -123,8 +116,6 @@ final class AppPreferences: ObservableObject {
     func restoreDefaults() {
         automaticMP3 = true
         mp3Folder = ""
-        backupEnabled = true
-        backupFolder = ""
         executablePath = AppPaths.defaultExecutable.path
         modelPath = AppPaths.defaultModel.path
         language = "ja"

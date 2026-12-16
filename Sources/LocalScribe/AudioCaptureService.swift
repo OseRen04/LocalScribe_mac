@@ -5,6 +5,19 @@ import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
+enum CaptureTarget: Hashable {
+    case mac
+    case legacyMac
+    case application(Int32)
+
+    var applicationID: Int32? {
+        if case .application(let id) = self { return id }
+        return nil
+    }
+
+    var usesScreenCaptureKit: Bool { self != .mac }
+}
+
 struct CaptureApplication: Identifiable, Hashable {
     let id: Int32
     let name: String
@@ -36,7 +49,7 @@ private enum AudioCaptureError: LocalizedError {
 }
 
 /// Owns the macOS permissions and device lifetime. Main WAV writes and sample
-/// conversion use one serial queue. Optional backups have independent workers.
+/// conversion use one serial queue.
 /// ScreenCaptureKit's audio filter is per application, including all browser tabs.
 /// References:
 /// https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos
@@ -45,9 +58,10 @@ private enum AudioCaptureError: LocalizedError {
 final class AudioCaptureService: NSObject {
     var onLevel: ((String, Float) -> Void)?
     var onFailure: ((String) -> Void)?
-    var onBackup: ((String, Int, String?) -> Void)?
 
     private let audioQueue = DispatchQueue(label: "local.localscribe.audio", qos: .userInitiated)
+    private let makeSystemTap: () -> WholeMacInput
+    private var systemTap: WholeMacInput?
     private var stream: SCStream?
     private var streamOutput: AudioStreamOutput?
     private var microphone: AVAudioEngine?
@@ -62,23 +76,26 @@ final class AudioCaptureService: NSObject {
     private var didReportFailure = false
     private var stopWaiters: [CheckedContinuation<CaptureResult, Error>] = []
 
-    func applications() async throws -> [CaptureApplication] {
-        let content = try await shareableContent()
+    init(makeSystemTap: @escaping () -> WholeMacInput = { SystemAudioTap() }) {
+        self.makeSystemTap = makeSystemTap
+        super.init()
+    }
+
+    // Listing processes must not initiate a screen recording authorization request.
+    func applications() -> [CaptureApplication] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        var seen = Set<Int32>()
-        return content.applications.compactMap { application in
-            guard application.processID != ownPID,
-                  !application.applicationName.isEmpty,
-                  seen.insert(application.processID).inserted else { return nil }
-            return CaptureApplication(id: application.processID,
-                                      name: application.applicationName,
-                                      bundleIdentifier: application.bundleIdentifier)
+        return NSWorkspace.shared.runningApplications.compactMap { app -> CaptureApplication? in
+            guard app.processIdentifier != ownPID, app.processIdentifier > 0,
+                  !app.isTerminated, app.activationPolicy != .prohibited,
+                  let name = app.localizedName, !name.isEmpty else { return nil }
+            return CaptureApplication(id: app.processIdentifier, name: name,
+                                      bundleIdentifier: app.bundleIdentifier ?? "")
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func start(directory: URL, applicationID: Int32?, includeMicrophone: Bool,
-               backupDirectory: URL? = nil) async throws {
-        guard stream == nil, !isStarting, !isStopping else {
+    func start(directory: URL, target: CaptureTarget, includeMicrophone: Bool,
+               prepareSession: () throws -> Void) async throws {
+        guard activeCaptureID == nil, !isStarting, !isStopping else {
             throw AudioCaptureError.message("録音の開始・停止処理が完了していません。")
         }
         isStarting = true
@@ -86,86 +103,86 @@ final class AudioCaptureService: NSObject {
         activeCaptureID = captureID
         defer {
             isStarting = false
-            if stream == nil { activeCaptureID = nil }
+            if writers.isEmpty {
+                systemTap?.stop()
+                systemTap = nil
+                activeCaptureID = nil
+            }
         }
         failures = []
         didReportFailure = false
         lastResult = nil
 
-        let content = try await shareableContent()
-        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
-                ?? content.displays.first else {
-            throw AudioCaptureError.message("利用できるディスプレイがありません。画面を接続してから再試行してください。")
-        }
-        let filter: SCContentFilter
-        if let applicationID {
-            guard let application = content.applications.first(where: { $0.processID == applicationID }) else {
-                throw AudioCaptureError.message("選択したアプリが終了しています。録音対象の一覧を更新してください。")
-            }
-            filter = SCContentFilter(display: display, including: [application], exceptingWindows: [])
+        let filter: SCContentFilter?
+        if target.usesScreenCaptureKit {
+            filter = try await screenFilter(applicationID: target.applicationID)
         } else {
-            let ownPID = ProcessInfo.processInfo.processIdentifier
-            filter = SCContentFilter(display: display,
-                                     excludingApplications: content.applications.filter { $0.processID == ownPID },
-                                     exceptingWindows: [])
+            filter = nil
         }
         if includeMicrophone {
             try await authorizeMicrophone()
         }
 
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        epoch = hostClockSeconds()
         let report: (String) -> Void = { [weak self] message in
             Task { @MainActor [weak self] in
                 guard let self, self.activeCaptureID == captureID else { return }
                 self.recordFailure(message)
             }
         }
+        if !target.usesScreenCaptureKit {
+            let tap = makeSystemTap()
+            try await tap.start(onFailure: report)
+            systemTap = tap
+        }
+        // Only create a library entry after source selection and permission checks.
+        try prepareSession()
+        epoch = hostClockSeconds()
         let level: (String, Float) -> Void = { [weak self] source, value in
             Task { @MainActor [weak self] in
                 guard let self, self.activeCaptureID == captureID else { return }
                 self.onLevel?(source, value)
             }
         }
-        func backup(for source: String) -> SegmentBackup? {
-            guard let backupDirectory else { return nil }
-            return SegmentBackup(directory: backupDirectory, source: source) { [weak self] source, count, warning in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeCaptureID == captureID else { return }
-                    self.onBackup?(source, count, warning)
-                }
-            }
-        }
         let systemWriter = try AudioTrackWriter(source: "system", url: directory.appendingPathComponent("system.wav"),
-                                               epoch: epoch, backup: backup(for: "system"), onLevel: level, onFailure: report)
+                                               epoch: epoch, onLevel: level, onFailure: report)
         writers = [systemWriter]
 
-        let configuration = SCStreamConfiguration()
-        configuration.capturesAudio = true
-        configuration.excludesCurrentProcessAudio = true
-        configuration.sampleRate = 48_000
-        configuration.channelCount = 2
-        // No .screen output is registered or saved. Minimize unused visual work.
-        configuration.width = 2
-        configuration.height = 2
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        configuration.showsCursor = false
-        configuration.queueDepth = 3
-
-        let output = AudioStreamOutput(writer: systemWriter, onFailure: report)
-        let newStream = SCStream(filter: filter, configuration: configuration, delegate: output)
-        stream = newStream
-        streamOutput = output
-
         do {
-            try newStream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
+            if let filter {
+                let configuration = SCStreamConfiguration()
+                configuration.capturesAudio = true
+                configuration.excludesCurrentProcessAudio = true
+                configuration.sampleRate = 48_000
+                configuration.channelCount = 2
+                // No .screen output is registered or saved. Minimize unused visual work.
+                configuration.width = 2
+                configuration.height = 2
+                configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+                configuration.showsCursor = false
+                configuration.queueDepth = 3
+
+                let output = AudioStreamOutput(writer: systemWriter, onFailure: report)
+                let newStream = SCStream(filter: filter, configuration: configuration, delegate: output)
+                stream = newStream
+                streamOutput = output
+
+                try newStream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
+            } else if let systemTap {
+                let queue = audioQueue
+                systemTap.receive { pcm, timestamp in
+                    let arrived = hostClockSeconds()
+                    queue.async { systemWriter.append(pcm, timestamp: timestamp, arrival: arrived) }
+                }
+            } else {
+                throw AudioCaptureError.message("システム音声の入力を初期化できませんでした。")
+            }
             if includeMicrophone {
                 let micWriter = try AudioTrackWriter(source: "microphone", url: directory.appendingPathComponent("microphone.wav"),
-                                                    epoch: epoch, backup: backup(for: "microphone"), onLevel: level, onFailure: report)
+                                                    epoch: epoch, onLevel: level, onFailure: report)
                 writers.append(micWriter)
                 try startMicrophone(writer: micWriter, onFailure: report)
             }
-            try await newStream.startCapture()
+            try await stream?.startCapture()
             if let first = failures.first {
                 didReportFailure = true
                 onFailure?(first)
@@ -174,7 +191,9 @@ final class AudioCaptureService: NSObject {
             // A microphone may already be running if ScreenCaptureKit startup fails.
             // Always stop both producers and close any partial WAV before returning.
             stopMicrophone()
-            try? await newStream.stopCapture()
+            systemTap?.stop()
+            systemTap = nil
+            try? await stream?.stopCapture()
             let elapsed = max(0, hostClockSeconds() - epoch)
             let currentWriters = writers
             _ = await finishWriters(currentWriters, duration: elapsed)
@@ -196,15 +215,17 @@ final class AudioCaptureService: NSObject {
         guard !isStarting else {
             throw AudioCaptureError.message("録音の開始処理中です。開始が完了してから停止してください。")
         }
-        guard let currentStream = stream else {
+        guard !writers.isEmpty else {
             if let lastResult { return lastResult }
             return CaptureResult(tracks: [], durationSeconds: 0, warnings: [])
         }
         isStopping = true
         let duration = max(0, hostClockSeconds() - epoch)
         stopMicrophone()
+        systemTap?.stop()
+        systemTap = nil
         do {
-            try await currentStream.stopCapture()
+            try await stream?.stopCapture()
         } catch {
             failures.append("音声ストリームの終了時: \(error.localizedDescription)")
         }
@@ -233,10 +254,26 @@ final class AudioCaptureService: NSObject {
         return result
     }
 
-    private func shareableContent() async throws -> SCShareableContent {
-        if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
-            throw AudioCaptureError.message("システム音声を録音するには、システム設定の「プライバシーとセキュリティ」でLocalScribeの画面収録／システムオーディオ録音を許可し、アプリを再起動してください。")
+    private func screenFilter(applicationID: Int32?) async throws -> SCContentFilter {
+        let content = try await shareableContent()
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first else {
+            throw AudioCaptureError.message("利用できるディスプレイがありません。画面を接続してから再試行してください。")
         }
+        if let applicationID {
+            guard let application = content.applications.first(where: { $0.processID == applicationID }) else {
+                throw AudioCaptureError.message("選択したアプリが終了したか、録音対象として取得できません。一覧を更新して選び直してください。")
+            }
+            return SCContentFilter(display: display, including: [application], exceptingWindows: [])
+        } else {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            return SCContentFilter(display: display,
+                                   excludingApplications: content.applications.filter { $0.processID == ownPID },
+                                   exceptingWindows: [])
+        }
+    }
+
+    private func shareableContent() async throws -> SCShareableContent {
         do {
             return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         } catch {
@@ -302,7 +339,7 @@ final class AudioCaptureService: NSObject {
     }
 
     private func recordFailure(_ message: String) {
-        guard stream != nil else { return }
+        guard activeCaptureID != nil else { return }
         if !failures.contains(message) { failures.append(message) }
         guard !isStarting, !isStopping, !didReportFailure else { return }
         didReportFailure = true
@@ -312,14 +349,7 @@ final class AudioCaptureService: NSObject {
     private func finishWriters(_ currentWriters: [AudioTrackWriter], duration: Double) async -> [FinishedAudioTrack] {
         await withCheckedContinuation { continuation in
             audioQueue.async {
-                let main = currentWriters.map { $0.finish(duration: duration) }
-                currentWriters.forEach { $0.backup?.flush() }
-                let deadline = DispatchTime.now() + 5
-                let results = zip(currentWriters, main).map { writer, result in
-                    guard let warning = writer.backup?.finish(deadline: deadline) else { return result }
-                    return FinishedAudioTrack(track: result.track, warnings: result.warnings + [warning])
-                }
-                continuation.resume(returning: results)
+                continuation.resume(returning: currentWriters.map { $0.finish(duration: duration) })
             }
         }
     }
@@ -390,7 +420,6 @@ enum AudioTrackFormat {
 /// Output is mono, 16 kHz, signed 16-bit little-endian WAV. Conversion retains
 /// silence; timestamp gaps are explicitly padded to keep both tracks aligned.
 private final class AudioTrackWriter {
-    let backup: SegmentBackup?
     private let source: String
     private let url: URL
     private let epoch: Double
@@ -413,9 +442,8 @@ private final class AudioTrackWriter {
     // Standard RIFF WAV has a 4 GiB size limit. Keep room for its header/chunks.
     private let maximumFrames: AVAudioFramePosition = 2_000_000_000
 
-    init(source: String, url: URL, epoch: Double, backup: SegmentBackup?, onLevel: @escaping (String, Float) -> Void,
+    init(source: String, url: URL, epoch: Double, onLevel: @escaping (String, Float) -> Void,
          onFailure: @escaping (String) -> Void) throws {
-        self.backup = backup
         self.source = source
         self.url = url
         self.epoch = epoch
@@ -572,7 +600,6 @@ private final class AudioTrackWriter {
         guard let file else { throw AudioCaptureError.message("録音ファイルが閉じられています。") }
         if skipped == 0 {
             try file.write(from: buffer)
-            backup?.append(buffer)
         } else {
             guard let trimmed = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(count)),
                   let source = buffer.floatChannelData?[0], let destination = trimmed.floatChannelData?[0] else {
@@ -581,7 +608,6 @@ private final class AudioTrackWriter {
             trimmed.frameLength = AVAudioFrameCount(count)
             destination.update(from: source.advanced(by: skipped), count: count)
             try file.write(from: trimmed)
-            backup?.append(trimmed)
         }
         writtenFrames += AVAudioFramePosition(count)
     }

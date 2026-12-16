@@ -45,6 +45,28 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 cd "$PROJECT_DIR"
+# Re-signing a local build can invalidate macOS privacy grants. Reuse only
+# the verified installed bundle whose signed resources match these inputs.
+SIGN_IDENTITY="${LOCALSCRIBE_SIGN_IDENTITY:--}"
+BUILD_INPUTS=(Package.swift Launch.command scripts/build-local.sh scripts/common.sh Sources Resources Tests)
+if [ -f Package.resolved ]; then BUILD_INPUTS+=(Package.resolved); fi
+build_fingerprint() {
+    {
+        printf '%s\0' "$SIGN_IDENTITY"
+        find -L "${BUILD_INPUTS[@]}" -type f ! -name .DS_Store -exec shasum -a 256 {} + | LC_ALL=C sort
+    } | shasum -a 256 | awk '{print $1}'
+}
+FINGERPRINT="$(build_fingerprint)"
+STAMP="Contents/Resources/LocalScribe-build.sha256"
+if [ "$OPEN_AFTER_BUILD" -eq 1 ] && [ -x "$INSTALL_APP/Contents/MacOS/LocalScribe" ] &&
+    [ -f "$INSTALL_APP/$STAMP" ] && [ ! -L "$INSTALL_APP/$STAMP" ] &&
+    [ "$(cat "$INSTALL_APP/$STAMP")" = "$FINGERPRINT" ] &&
+    codesign --verify --strict "$INSTALL_APP"; then
+    printf '変更がないため、インストール済みの LocalScribe を開きます。\n'
+    open "$INSTALL_APP"
+    exit 0
+fi
+
 printf '録音・MP3保存・文字起こしのテストを実行します。\n'
 xcrun swift test
 printf 'Mac 用アプリを Release ビルドします。\n'
@@ -63,7 +85,10 @@ if [ -f "$PROJECT_DIR/Resources/AppIcon.icns" ]; then
     /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$STAGED_APP/Contents/Info.plist"
 fi
 plutil -lint "$STAGED_APP/Contents/Info.plist"
-codesign --force --sign - --timestamp=none --identifier "$LOCALSCRIBE_BUNDLE_ID" "$STAGED_APP"
+CURRENT_FINGERPRINT="$(build_fingerprint)"
+[ "$CURRENT_FINGERPRINT" = "$FINGERPRINT" ] || localscribe_fail "ビルド中にファイルが変わりました。再実行してください。"
+printf '%s\n' "$FINGERPRINT" > "$STAGED_APP/$STAMP"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none --identifier "$LOCALSCRIBE_BUNDLE_ID" "$STAGED_APP"
 codesign --verify --strict --verbose=2 "$STAGED_APP"
 
 if [ -e "$DIST_APP" ]; then

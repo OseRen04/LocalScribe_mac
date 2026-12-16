@@ -2,11 +2,15 @@
 
 ## 実装の境界
 
-SwiftUI の GUI、ScreenCaptureKit のシステム音声取得、AVAudioEngine のマイク取得、ファイル保存、ローカル subprocess による whisper.cpp 呼び出しで構成します。文字起こしエンジンは音声認識モデルです。汎用 LLM の要約機能は初版の対象にしていません。
+SwiftUI の GUI、Core Audio または ScreenCaptureKit によるシステム音声取得、AVAudioEngine のマイク取得、ファイル保存、ローカル subprocess による whisper.cpp 呼び出しで構成します。
 
 システム音声とマイクは 16 kHz / モノラルの WAV に別々に保存し、各トラックを別々に文字起こしして時刻順に結合します。音量差やスピーカーの回り込みを、取得元ラベルだけで解決できるわけではありません。人物ごとの話者識別も行いません。
 
-GUI は Swift Package の `LocalScribe` 実行ターゲットです。macOS の権限要求をアプリとして扱わせるため、通常利用では裸の `swift run` ではなく `.app` バンドルから起動してください。`Info.plist` に画面・システム音声とマイクの利用目的を含めています。システム音声の取得には ScreenCaptureKit に対する macOS の収録許可が必要です。
+GUI は Swift Package の `LocalScribe` 実行ターゲットです。通常は `~/Applications/LocalScribe.app` から起動してください。
+
+「Mac全体」は macOS 14.2 以降の Core Audio プロセスタップを使います。`NSAudioCaptureUsageDescription` を宣言し、非公開の集約デバイスでシステム音声を受け取ります。録音開始時の許可待ちはバックグラウンドで行い、保存準備ができるまで入力を破棄します。アプリ一覧は NSWorkspace で取得します。アプリ指定と「Mac全体（従来方式）」だけが ScreenCaptureKit を呼びます。選択した方式が失敗したとき、別の方式に自動で切り替えません。
+
+新規録音は連続 WAV だけを書き込みます。旧版の `backupPath` と `BackupRecovery` は既存ファイルの取り込みに使います。
 
 ## 録音の削除と MP3 保存
 
@@ -30,12 +34,14 @@ whisper.cpp は静的ライブラリと埋め込み Metal ソースでビルド�
 
 ## ローカルリリース
 
-`scripts/build-local.sh` は次を順に行います。
+`Launch.command` は `scripts/build-local.sh --open` を呼びます。入力ファイルと署名指定のハッシュが保存済みの値と一致し、インストール済みアプリの署名が有効なら、そのまま開きます。`bash scripts/build-local.sh` では毎回テストとビルドを行います。
+
+ビルド時は次を順に行います。
 
 1. OS・Swift を確認する。Whisper や FFmpeg がない場合は案内を表示してビルドを続ける。
 2. `swift test` を実行する。失敗した場合は先へ進まない。
 3. `swift build --configuration release --product LocalScribe` を実行する。
-4. `.app` を組み立て、ad-hoc 署名し、署名を検証する。
+4. `.app` を組み立て、指定された署名（標準は ad-hoc）を施して検証する。
 5. 同じ bundle identifier の旧版だけを退避してインストールする。
 6. `--open` 指定時はアプリを起動する。
 

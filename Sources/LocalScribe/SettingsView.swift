@@ -33,10 +33,7 @@ struct SettingsView: View {
                     .foregroundStyle(.orange).textSelection(.enabled)
             }
             Divider()
-            Toggle("3分ごとにWAVを予備保存", isOn: $preferences.backupEnabled)
-            folderChoice("予備録音の保存先", path: $preferences.backupFolder, fallback: "各録音のフォルダ内の Backup")
-            Text("停止時に最後の3分未満の区間も保存します。Macの故障に備える場合は外付けSSDなどのフォルダを選んでください。")
-            Text("別の場所に保存したMP3や予備録音は、録音ライブラリから削除しても残ります。")
+            Text("別の場所に保存したMP3は、録音ライブラリから削除しても残ります。")
                 .foregroundStyle(.secondary)
             Spacer()
         }.padding(18).disabled(isBusy)
@@ -92,10 +89,10 @@ struct SettingsView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
                     Text("macOSの権限").font(.headline)
-                    Text("システム音声の取得には画面収録／システムオーディオの権限が必要です。映像ファイルは保存しません。マイク併用時にはマイク権限も必要です。")
+                    Text("「Mac全体」はシステムオーディオ録音のみを使います。アプリ指定と「Mac全体（従来方式）」は画面収録の許可が必要です。映像は保存しません。マイクを使う場合はマイクの許可も必要です。")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("画面収録の設定を開く") { openPrivacyPane("Privacy_ScreenCapture") }
+                        Button("システム音声・画面収録の設定を開く") { openPrivacyPane("Privacy_ScreenCapture") }
                         Button("マイクの設定を開く") { openPrivacyPane("Privacy_Microphone") }
                     }
                     Text("許可を変更した場合は、アプリを終了して起動し直してください。")

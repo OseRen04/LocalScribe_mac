@@ -65,9 +65,6 @@ struct ContentView: View {
                 }
 
                 Divider()
-                Button { model.recoverBackup() } label: {
-                    Label("予備録音からMP3を復元…", systemImage: "arrow.counterclockwise")
-                }.disabled(model.isBusy).padding(.horizontal, 14).padding(.top, 12)
                 HStack(spacing: 7) {
                     Image(systemName: "internaldrive")
                     Text("録音・文字起こしは端末内で処理")
@@ -91,7 +88,7 @@ struct ContentView: View {
                     Circle().fill(model.activity == .recording ? .red : localScribeAccent).frame(width: 6, height: 6)
                     Text(model.statusMessage).lineLimit(2)
                     Spacer()
-                    Text("LOCAL · v0.3.0").tracking(1.1)
+                    Text("LOCAL · v0.3.1").tracking(1.1)
                 }
                 .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.vertical, 12)
             }
@@ -101,7 +98,7 @@ struct ContentView: View {
         .alert(item: $pendingDeletion) { session in
             Alert(
                 title: Text("「\(session.title)」を削除しますか？"),
-                message: Text("\(session.createdAt.formatted(date: .abbreviated, time: .shortened))・\(durationLabel(session.durationSeconds))\n録音フォルダ内のWAV・MP3・予備録音・文字起こしをまとめてゴミ箱に移します。別の場所に保存したファイルは残ります。"),
+                message: Text("\(session.createdAt.formatted(date: .abbreviated, time: .shortened))・\(durationLabel(session.durationSeconds))\n録音フォルダ内のWAV・MP3・文字起こしなどをまとめてゴミ箱に移します。別の場所に保存したファイルは残ります。"),
                 primaryButton: .destructive(Text("ゴミ箱に移す")) { model.trashRecording(id: session.id) },
                 secondaryButton: .cancel(Text("キャンセル"))
             )
@@ -147,22 +144,22 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("録音対象").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     HStack(spacing: 7) {
-                        Picker("録音対象", selection: $model.applicationID) {
-                            Text("Mac全体").tag(Optional<Int32>.none)
+                        Picker("録音対象", selection: $model.target) {
+                            Text("Mac全体").tag(CaptureTarget.mac)
+                            Text("Mac全体（従来方式）").tag(CaptureTarget.legacyMac)
                             ForEach(model.applications) { app in
-                                Text(app.name).tag(Optional(app.id))
+                                Text(app.name).tag(CaptureTarget.application(app.id))
                             }
-                            if let selected = model.applicationID,
+                            if let selected = model.target.applicationID,
                                !model.applications.contains(where: { $0.id == selected }) {
-                                Text("終了したアプリ · 選び直してください").tag(Optional(selected))
+                                Text("終了したアプリ · 選び直してください").tag(CaptureTarget.application(selected))
                             }
                         }.labelsHidden().disabled(model.isBusy)
                         Button { model.refreshApplications() } label: {
-                            if model.refreshingApplications { ProgressView().controlSize(.small).frame(width: 14, height: 14) }
-                            else { Image(systemName: "arrow.clockwise") }
+                            Image(systemName: "arrow.clockwise")
                         }
-                        .help("録音対象のアプリ一覧を取得（画面収録権限が必要）")
-                        .disabled(model.isBusy || model.refreshingApplications)
+                        .help("録音対象のアプリ一覧を更新")
+                        .disabled(model.isBusy)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .leading, spacing: 9) {
@@ -172,9 +169,7 @@ struct ContentView: View {
                 }.frame(width: 160, alignment: .leading)
             }
 
-            Text(model.applicationID == nil
-                 ? "Mac全体では通知音なども入ります。アプリ指定でも、ブラウザ内の全タブの音声が対象です。"
-                 : "選んだアプリの音声を録音します。ブラウザでは全タブの音声が対象です。")
+            Text(model.targetDescription)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 16) {
@@ -198,7 +193,7 @@ struct ContentView: View {
                             .frame(minWidth: 165)
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(model.isBusy || model.refreshingApplications)
+                    .disabled(model.isBusy)
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                 }
                 if model.activity == .starting || model.activity == .stopping { ProgressView().controlSize(.small) }
@@ -222,22 +217,12 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 16) {
                 Toggle("停止後にMP3を保存", isOn: $preferences.automaticMP3)
-                Toggle("3分ごとにWAVを予備保存", isOn: $preferences.backupEnabled)
                 Spacer()
                 Button("保存先…") { model.showingSettings = true }
             }.disabled(model.isBusy).controlSize(.small)
             if preferences.automaticMP3 && AppPaths.ffmpeg == nil {
                 Text("MP3保存にはFFmpegが必要です。ターミナルで brew install ffmpeg を実行してください。")
                     .foregroundStyle(.orange).textSelection(.enabled)
-            }
-            if model.activity == .recording && preferences.backupEnabled {
-                ForEach(model.includeMicrophone ? ["system", "microphone"] : ["system"], id: \.self) { source in
-                    let count = model.backupCounts[source] ?? 0
-                    let failure = model.backupErrors[source]
-                    let saved = count == 0 ? "最初の区間を保存中" : "\(durationLabel(Double(count) * 180))まで確定"
-                    Text("\(sourceLabel(source))の予備 · \(failure ?? saved)")
-                        .foregroundStyle(failure == nil ? Color.secondary : Color.orange)
-                }
             }
         }.font(.caption)
     }
@@ -343,6 +328,9 @@ struct ContentView: View {
             } else {
                 Button("MP3で保存…") { model.exportMP3() }.disabled(session.tracks.isEmpty)
             }
+            if session.backupPath != nil {
+                Button("旧版の予備録音からMP3を復元…") { model.recoverBackup() }
+            }
             Divider()
             Group {
                 Button("テキスト（.txt）") { model.exportTranscript(extension: "txt") }
@@ -351,7 +339,7 @@ struct ContentView: View {
             }
             .disabled(model.transcript.isEmpty)
         }
-        .disabled(model.isBusy || (session.tracks.isEmpty && model.transcript.isEmpty))
+        .disabled(model.isBusy || (session.tracks.isEmpty && model.transcript.isEmpty && session.backupPath == nil))
     }
 
     private var setupCard: some View {

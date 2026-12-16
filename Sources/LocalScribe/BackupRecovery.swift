@@ -4,7 +4,8 @@ import Foundation
 import TranscriptCore
 
 enum BackupRecovery {
-    private static let framesPerSegment = SegmentBackup.framesPerSegment
+    // Import existing 0.3.0 files only. New recordings are continuous.
+    private static let framesPerSegment = 180 * 16_000
     private struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }

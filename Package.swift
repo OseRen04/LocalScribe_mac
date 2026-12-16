@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "LocalScribe",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("14.2")],
     products: [
         .executable(name: "LocalScribe", targets: ["LocalScribe"]),
         .library(name: "TranscriptCore", targets: ["TranscriptCore"])
@@ -19,6 +19,7 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("CoreMedia")
             ]
         ),
