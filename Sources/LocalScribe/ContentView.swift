@@ -65,6 +65,9 @@ struct ContentView: View {
                 }
 
                 Divider()
+                Button { model.recoverBackup() } label: {
+                    Label("予備録音からMP3を復元…", systemImage: "arrow.counterclockwise")
+                }.disabled(model.isBusy).padding(.horizontal, 14).padding(.top, 12)
                 HStack(spacing: 7) {
                     Image(systemName: "internaldrive")
                     Text("録音・文字起こしは端末内で処理")
@@ -79,7 +82,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         recorderCard
                         if let error = model.errorMessage { errorBanner(error) }
-                        if !preferences.isReady { setupCard }
+                        if preferences.transcribeAfterRecording && !preferences.isReady { setupCard }
                         transcriptCard
                     }.padding(24)
                 }
@@ -88,7 +91,7 @@ struct ContentView: View {
                     Circle().fill(model.activity == .recording ? .red : localScribeAccent).frame(width: 6, height: 6)
                     Text(model.statusMessage).lineLimit(2)
                     Spacer()
-                    Text("LOCAL · v0.2.0").tracking(1.1)
+                    Text("LOCAL · v0.3.0").tracking(1.1)
                 }
                 .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.vertical, 12)
             }
@@ -98,7 +101,7 @@ struct ContentView: View {
         .alert(item: $pendingDeletion) { session in
             Alert(
                 title: Text("「\(session.title)」を削除しますか？"),
-                message: Text("\(session.createdAt.formatted(date: .abbreviated, time: .shortened))・\(durationLabel(session.durationSeconds))\n音声と文字起こしを含む録音フォルダ全体をゴミ箱に移します。別の場所に書き出したファイルは残ります。"),
+                message: Text("\(session.createdAt.formatted(date: .abbreviated, time: .shortened))・\(durationLabel(session.durationSeconds))\n録音フォルダ内のWAV・MP3・予備録音・文字起こしをまとめてゴミ箱に移します。別の場所に保存したファイルは残ります。"),
                 primaryButton: .destructive(Text("ゴミ箱に移す")) { model.trashRecording(id: session.id) },
                 secondaryButton: .cancel(Text("キャンセル"))
             )
@@ -137,7 +140,7 @@ struct ContentView: View {
                 }
             }
 
-            TextField("録音タイトル（省略可）", text: $model.recordingTitle)
+            TextField("録音タイトル・MP3ファイル名（省略時は日時）", text: $model.recordingTitle)
                 .textFieldStyle(.roundedBorder).controlSize(.large).disabled(model.isBusy)
 
             HStack(alignment: .top, spacing: 16) {
@@ -181,6 +184,7 @@ struct ContentView: View {
                 }
             }
 
+            recordingOptions
             HStack(spacing: 12) {
                 if model.activity == .recording {
                     Button { model.stopRecording() } label: {
@@ -214,6 +218,30 @@ struct ContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Color.primary.opacity(0.07)))
     }
 
+    private var recordingOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 16) {
+                Toggle("停止後にMP3を保存", isOn: $preferences.automaticMP3)
+                Toggle("3分ごとにWAVを予備保存", isOn: $preferences.backupEnabled)
+                Spacer()
+                Button("保存先…") { model.showingSettings = true }
+            }.disabled(model.isBusy).controlSize(.small)
+            if preferences.automaticMP3 && AppPaths.ffmpeg == nil {
+                Text("MP3保存にはFFmpegが必要です。ターミナルで brew install ffmpeg を実行してください。")
+                    .foregroundStyle(.orange).textSelection(.enabled)
+            }
+            if model.activity == .recording && preferences.backupEnabled {
+                ForEach(model.includeMicrophone ? ["system", "microphone"] : ["system"], id: \.self) { source in
+                    let count = model.backupCounts[source] ?? 0
+                    let failure = model.backupErrors[source]
+                    let saved = count == 0 ? "最初の区間を保存中" : "\(durationLabel(Double(count) * 180))まで確定"
+                    Text("\(sourceLabel(source))の予備 · \(failure ?? saved)")
+                        .foregroundStyle(failure == nil ? Color.secondary : Color.orange)
+                }
+            }
+        }.font(.caption)
+    }
+
     private var transcriptCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
@@ -226,6 +254,9 @@ struct ContentView: View {
                 }
                 Spacer()
                 if let session = model.selectedSession {
+                    Button("MP3で保存…") { model.exportMP3() }
+                        .disabled(model.isBusy || session.tracks.isEmpty)
+                        .help("音声をまとめて名前を付けて保存")
                     Button { model.showRecordingFolder() } label: { Image(systemName: "folder") }
                         .help("保存先を開く")
                     Button(role: .destructive) { pendingDeletion = session } label: {
@@ -238,6 +269,13 @@ struct ContentView: View {
             }
 
             if let session = model.selectedSession {
+                if let path = session.savedMP3Path {
+                    Button { model.revealMP3(path) } label: {
+                        Label((path as NSString).lastPathComponent, systemImage: "waveform")
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    .buttonStyle(.link).help("Finderで表示 · \(path)")
+                }
                 HStack(spacing: 8) {
                     ForEach(session.tracks, id: \.source) { track in
                         Button { model.togglePlayback(track) } label: {

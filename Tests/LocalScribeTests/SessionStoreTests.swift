@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import XCTest
 @testable import LocalScribe
@@ -31,6 +32,44 @@ final class SessionStoreTests: XCTestCase {
             try Data(track.source.utf8).write(to: directory.appendingPathComponent(track.filename))
         }
         return session
+    }
+
+    @MainActor
+    func testAutomaticMP3CanBeRetriedWithoutTranscriptOrLosingWAVs() async throws {
+        let store = try makeStore()
+        var session = try addSession(to: store)
+        session.status = .recorded
+        session.title = "テスト01"
+        let dir = store.directory(for: session.id)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("transcript.txt"))
+        try store.save(session)
+        let model = AppModel(store: store)
+        let failed = await model.saveAutomaticMP3(session, directory: dir, executable: nil)
+        XCTAssertNil(failed.savedMP3Path)
+        XCTAssertFalse(failed.warnings.isEmpty)
+        XCTAssertEqual(failed.status, .recorded)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertEqual(try store.mp3Inputs(for: failed).count, 2)
+        guard let executable = AppPaths.ffmpeg else { throw XCTSkip("FFmpeg 未導入") }
+        for track in session.tracks {
+            try autoreleasepool {
+                let file = try AVAudioFile(forWriting: dir.appendingPathComponent(track.filename),
+                                           settings: AudioTrackFormat.wavSettings)
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_000))
+                buffer.frameLength = 16_000
+                let data = try XCTUnwrap(buffer.floatChannelData?[0])
+                for i in 0..<16_000 { data[i] = Float(sin(Double(i) / 7)) * 0.1 }
+                try file.write(from: buffer)
+            }
+        }
+        let saved = await model.saveAutomaticMP3(session, directory: dir, executable: executable)
+        XCTAssertTrue(saved.warnings.isEmpty, "\(saved.warnings)")
+        XCTAssertEqual(saved.savedMP3Path, dir.appendingPathComponent("テスト01.mp3").path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(saved.savedMP3Path)))
+        XCTAssertEqual(try store.mp3Inputs(for: saved).count, 2)
+        try store.save(saved)
+        XCTAssertEqual(try store.load().sessions.first?.savedMP3Path, saved.savedMP3Path)
+        XCTAssertFalse(model.isBusy)
     }
 
     @MainActor

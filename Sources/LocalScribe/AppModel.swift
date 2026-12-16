@@ -31,6 +31,9 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
     @Published private(set) var playingSource: String?
     @Published var showingSettings = false
+    @Published private(set) var backupCounts: [String: Int] = [:]
+    @Published private(set) var backupErrors: [String: String] = [:]
+    private var recordingAssertion: NSObjectProtocol?
 
     let preferences = AppPreferences()
     let store: SessionStore
@@ -55,6 +58,11 @@ final class AppModel: ObservableObject {
 
     init(store: SessionStore = SessionStore()) {
         self.store = store
+        capture.onBackup = { [weak self] source, count, message in
+            guard let self, self.activeSessionID != nil else { return }
+            self.backupCounts[source] = count
+            if let message { self.backupErrors[source] = message }
+        }
         capture.onLevel = { [weak self] source, level in
             if source == "system" { self?.systemLevel = level }
             if source == "microphone" { self?.microphoneLevel = level }
@@ -144,6 +152,8 @@ final class AppModel: ObservableObject {
         statusMessage = "録音の準備中…"
         errorMessage = nil
         startupFailure = nil
+        backupCounts = [:]
+        backupErrors = [:]
         let title = recordingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ja_JP")
@@ -154,13 +164,23 @@ final class AppModel: ObservableObject {
             includesMicrophone: includeMicrophone, status: .recording,
             tracks: [], warnings: [], lastError: nil
         )
+        let folder = store.directory(for: session.id)
+        let backup = preferences.backupEnabled
+            ? (preferences.backupFolder.isEmpty
+                ? folder.appendingPathComponent("Backup", isDirectory: true)
+                : URL(fileURLWithPath: preferences.backupFolder, isDirectory: true)
+                    .appendingPathComponent(session.id.uuidString, isDirectory: true))
+            : nil
+        session.backupPath = backup?.path
         do {
             try store.save(session)
             replaceInMemory(session)
             activeSessionID = session.id
             selectedSessionID = session.id
-            try await capture.start(directory: store.directory(for: session.id),
-                                    applicationID: applicationID, includeMicrophone: includeMicrophone)
+            try await capture.start(directory: folder, applicationID: applicationID,
+                                    includeMicrophone: includeMicrophone, backupDirectory: backup)
+            recordingAssertion = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled], reason: "LocalScribe 録音中")
             recordingStartedAt = Date()
             activity = .recording
             statusMessage = "録音中 · 停止すると音声を保存します"
@@ -200,6 +220,12 @@ final class AppModel: ObservableObject {
             persist(session)
             resetCaptureState()
             statusMessage = "録音を保存しました"
+            if preferences.automaticMP3 && !session.tracks.isEmpty {
+                let destination = preferences.mp3Folder.isEmpty
+                    ? store.directory(for: id) : URL(fileURLWithPath: preferences.mp3Folder, isDirectory: true)
+                session = await saveAutomaticMP3(session, directory: destination, executable: AppPaths.ffmpeg)
+                persist(session)
+            }
             if let failure {
                 errorMessage = "録音が中断されました。保存できた音声は残しています。\n\(failure)"
             } else if session.tracks.isEmpty {
@@ -208,8 +234,7 @@ final class AppModel: ObservableObject {
                 if preferences.isReady {
                     await runTranscription(id: id)
                 } else {
-                    statusMessage = "録音済み · 設定で文字起こし環境を確認してください"
-                    showingSettings = true
+                    statusMessage = "録音済み · 文字起こし環境は未設定です"
                 }
             }
         } catch {
@@ -225,11 +250,37 @@ final class AppModel: ObservableObject {
     }
 
     private func resetCaptureState() {
+        if let recordingAssertion {
+            ProcessInfo.processInfo.endActivity(recordingAssertion)
+            self.recordingAssertion = nil
+        }
         activity = .idle
         activeSessionID = nil
         recordingStartedAt = nil
         systemLevel = 0
         microphoneLevel = 0
+    }
+
+    // Save the MP3 before optional transcription. Failure never changes the recording's status.
+    func saveAutomaticMP3(_ recording: RecordingSession, directory: URL, executable: URL?) async -> RecordingSession {
+        var session = recording
+        activity = .exportingMP3
+        statusMessage = "MP3に変換しています…"
+        defer { activity = .idle }
+        do {
+            guard let executable else { throw ExportError.missingFFmpeg }
+            let inputs = try store.mp3Inputs(for: session)
+            let output = try await Task.detached(priority: .userInitiated) {
+                try MP3Exporter.exportAutomatically(inputs: inputs, directory: directory,
+                                                    title: recording.title, executable: executable)
+            }.value
+            session.savedMP3Path = output.path
+            statusMessage = "MP3を保存しました · \(output.lastPathComponent)"
+        } catch {
+            statusMessage = "WAVを保存しました · MP3の自動保存に失敗"
+            session.warnings.append("MP3の自動保存に失敗しました。WAVは残っています。\n\(error.localizedDescription)")
+        }
+        return session
     }
 
     private func runTranscription(id: UUID) async {
@@ -313,10 +364,70 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private enum ExportError: LocalizedError {
+        case missingFFmpeg
+        var errorDescription: String? { "MP3保存にはFFmpegが必要です。ターミナルで brew install ffmpeg を実行してください。" }
+    }
+
+    func revealMP3(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard url.pathExtension.lowercased() == "mp3", FileManager.default.fileExists(atPath: path) else {
+            errorMessage = "MP3が見つかりません。保存先を確認するか、もう一度書き出してください。"
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func recoverBackup() {
+        guard !isBusy, !isTerminating else { return }
+        guard let executable = AppPaths.ffmpeg else {
+            errorMessage = ExportError.missingFFmpeg.localizedDescription
+            return
+        }
+        let folder = NSOpenPanel()
+        folder.title = "3分ごとのWAVがあるフォルダを選択"
+        folder.canChooseDirectories = true
+        folder.canChooseFiles = false
+        folder.allowsMultipleSelection = false
+        if let path = selectedSession?.backupPath {
+            folder.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
+        }
+        guard folder.runModal() == .OK, let source = folder.url else { return }
+        let panel = NSSavePanel()
+        panel.title = "予備録音からMP3を復元"
+        panel.allowedContentTypes = [.mp3]
+        panel.nameFieldStringValue = "復元した録音.mp3"
+        guard panel.runModal() == .OK, let destination = panel.url, !isBusy, !isTerminating else { return }
+        stopPlayback()
+        activity = .exportingMP3
+        errorMessage = nil
+        statusMessage = "予備録音からMP3を復元しています…"
+        scheduleOperation {
+            defer { self.activity = .idle }
+            do {
+                let summary = try await Task.detached(priority: .userInitiated) {
+                    try BackupRecovery.exportMP3(from: source, to: destination, executable: executable)
+                }.value
+                self.statusMessage = "復元したMP3を保存しました"
+                let alert = NSAlert()
+                alert.messageText = "復元したMP3を保存しました"
+                alert.informativeText = "\(destination.lastPathComponent)\n\(summary)"
+                alert.addButton(withTitle: "閉じる")
+                alert.addButton(withTitle: "Finderで表示")
+                if !self.isTerminating && alert.runModal() == .alertSecondButtonReturn {
+                    self.revealMP3(destination.path)
+                }
+            } catch {
+                self.statusMessage = "MP3を復元できませんでした"
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     func exportMP3(source: String? = nil) {
         guard !isBusy, !isTerminating, let session = selectedSession, !session.tracks.isEmpty else { return }
         guard let executable = AppPaths.ffmpeg else {
-            errorMessage = "MP3の保存にはFFmpegが必要です。ターミナルで brew install ffmpeg を実行してから、もう一度お試しください。"
+            errorMessage = ExportError.missingFFmpeg.localizedDescription
             return
         }
         let panel = NSSavePanel()
@@ -324,7 +435,7 @@ final class AppModel: ObservableObject {
         panel.allowedContentTypes = [.mp3]
         panel.canCreateDirectories = true
         let suffix = source.map { " - \(sourceLabel($0))" } ?? ""
-        panel.nameFieldStringValue = "\(session.exportTitle)\(suffix).mp3"
+        panel.nameFieldStringValue = "\(MP3Exporter.filenameStem(session.title))\(suffix).mp3"
         guard panel.runModal() == .OK, let destination = panel.url,
               !isBusy, !isTerminating, selectedSessionID == session.id else { return }
 

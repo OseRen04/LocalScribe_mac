@@ -35,8 +35,8 @@ private enum AudioCaptureError: LocalizedError {
     }
 }
 
-/// Owns the macOS permissions and device lifetime. File I/O and sample conversion
-/// run on one serial worker queue, never on the main actor or in a microphone tap.
+/// Owns the macOS permissions and device lifetime. Main WAV writes and sample
+/// conversion use one serial queue. Optional backups have independent workers.
 /// ScreenCaptureKit's audio filter is per application, including all browser tabs.
 /// References:
 /// https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos
@@ -45,6 +45,7 @@ private enum AudioCaptureError: LocalizedError {
 final class AudioCaptureService: NSObject {
     var onLevel: ((String, Float) -> Void)?
     var onFailure: ((String) -> Void)?
+    var onBackup: ((String, Int, String?) -> Void)?
 
     private let audioQueue = DispatchQueue(label: "local.localscribe.audio", qos: .userInitiated)
     private var stream: SCStream?
@@ -75,7 +76,8 @@ final class AudioCaptureService: NSObject {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func start(directory: URL, applicationID: Int32?, includeMicrophone: Bool) async throws {
+    func start(directory: URL, applicationID: Int32?, includeMicrophone: Bool,
+               backupDirectory: URL? = nil) async throws {
         guard stream == nil, !isStarting, !isStopping else {
             throw AudioCaptureError.message("録音の開始・停止処理が完了していません。")
         }
@@ -125,8 +127,17 @@ final class AudioCaptureService: NSObject {
                 self.onLevel?(source, value)
             }
         }
+        func backup(for source: String) -> SegmentBackup? {
+            guard let backupDirectory else { return nil }
+            return SegmentBackup(directory: backupDirectory, source: source) { [weak self] source, count, warning in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeCaptureID == captureID else { return }
+                    self.onBackup?(source, count, warning)
+                }
+            }
+        }
         let systemWriter = try AudioTrackWriter(source: "system", url: directory.appendingPathComponent("system.wav"),
-                                               epoch: epoch, onLevel: level, onFailure: report)
+                                               epoch: epoch, backup: backup(for: "system"), onLevel: level, onFailure: report)
         writers = [systemWriter]
 
         let configuration = SCStreamConfiguration()
@@ -150,7 +161,7 @@ final class AudioCaptureService: NSObject {
             try newStream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
             if includeMicrophone {
                 let micWriter = try AudioTrackWriter(source: "microphone", url: directory.appendingPathComponent("microphone.wav"),
-                                                    epoch: epoch, onLevel: level, onFailure: report)
+                                                    epoch: epoch, backup: backup(for: "microphone"), onLevel: level, onFailure: report)
                 writers.append(micWriter)
                 try startMicrophone(writer: micWriter, onFailure: report)
             }
@@ -301,7 +312,14 @@ final class AudioCaptureService: NSObject {
     private func finishWriters(_ currentWriters: [AudioTrackWriter], duration: Double) async -> [FinishedAudioTrack] {
         await withCheckedContinuation { continuation in
             audioQueue.async {
-                continuation.resume(returning: currentWriters.map { $0.finish(duration: duration) })
+                let main = currentWriters.map { $0.finish(duration: duration) }
+                currentWriters.forEach { $0.backup?.flush() }
+                let deadline = DispatchTime.now() + 5
+                let results = zip(currentWriters, main).map { writer, result in
+                    guard let warning = writer.backup?.finish(deadline: deadline) else { return result }
+                    return FinishedAudioTrack(track: result.track, warnings: result.warnings + [warning])
+                }
+                continuation.resume(returning: results)
             }
         }
     }
@@ -354,10 +372,25 @@ private struct FinishedAudioTrack {
     let warnings: [String]
 }
 
+enum AudioTrackFormat {
+    static var wavSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+    }
+}
+
 /// All methods after initialization must run on AudioCaptureService.audioQueue.
 /// Output is mono, 16 kHz, signed 16-bit little-endian WAV. Conversion retains
 /// silence; timestamp gaps are explicitly padded to keep both tracks aligned.
 private final class AudioTrackWriter {
+    let backup: SegmentBackup?
     private let source: String
     private let url: URL
     private let epoch: Double
@@ -380,8 +413,9 @@ private final class AudioTrackWriter {
     // Standard RIFF WAV has a 4 GiB size limit. Keep room for its header/chunks.
     private let maximumFrames: AVAudioFramePosition = 2_000_000_000
 
-    init(source: String, url: URL, epoch: Double, onLevel: @escaping (String, Float) -> Void,
+    init(source: String, url: URL, epoch: Double, backup: SegmentBackup?, onLevel: @escaping (String, Float) -> Void,
          onFailure: @escaping (String) -> Void) throws {
+        self.backup = backup
         self.source = source
         self.url = url
         self.epoch = epoch
@@ -396,15 +430,8 @@ private final class AudioTrackWriter {
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw AudioCaptureError.message("同名の録音ファイルが既に存在します: \(url.lastPathComponent)")
         }
-        file = try AVAudioFile(forWriting: url, settings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false
-        ], commonFormat: .pcmFormatFloat32, interleaved: false)
+        file = try AVAudioFile(forWriting: url, settings: AudioTrackFormat.wavSettings,
+                               commonFormat: .pcmFormatFloat32, interleaved: false)
     }
 
     func append(_ pcm: AVAudioPCMBuffer, timestamp: Double?, arrival: Double) {
@@ -545,6 +572,7 @@ private final class AudioTrackWriter {
         guard let file else { throw AudioCaptureError.message("録音ファイルが閉じられています。") }
         if skipped == 0 {
             try file.write(from: buffer)
+            backup?.append(buffer)
         } else {
             guard let trimmed = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(count)),
                   let source = buffer.floatChannelData?[0], let destination = trimmed.floatChannelData?[0] else {
@@ -553,6 +581,7 @@ private final class AudioTrackWriter {
             trimmed.frameLength = AVAudioFrameCount(count)
             destination.update(from: source.advanced(by: skipped), count: count)
             try file.write(from: trimmed)
+            backup?.append(trimmed)
         }
         writtenFrames += AVAudioFramePosition(count)
     }

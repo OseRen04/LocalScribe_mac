@@ -10,6 +10,17 @@ final class MP3ExporterTests: XCTestCase {
         return directory
     }
 
+    func testAutomaticNamesStayVisibleAndFitInOnePathComponent() {
+        XCTAssertEqual(MP3Exporter.filenameStem(" ..会議:午後/記録.MP3.mp3 "), "会議-午後-記録")
+        XCTAssertEqual(MP3Exporter.filenameStem(" ... "), "録音")
+        let name = MP3Exporter.filenameStem("../../資料\\メモ\n\u{0}終")
+        XCTAssertFalse(name.hasPrefix("."))
+        XCTAssertNil(name.rangeOfCharacter(from: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)))
+        let longName = MP3Exporter.filenameStem(String(repeating: "が🎵", count: 120))
+        XCTAssertTrue(longName.hasPrefix("が🎵"))
+        XCTAssertLessThanOrEqual(longName.decomposedStringWithCanonicalMapping.utf8.count, 200)
+    }
+
     func testInvalidInputsAndFailedEncoderPreserveFilesAndRemoveStaging() throws {
         let directory = try temporaryDirectory()
         let source = directory.appendingPathComponent("system.wav")
@@ -37,6 +48,12 @@ final class MP3ExporterTests: XCTestCase {
         for command in ["/usr/bin/false", "/usr/bin/true"] {
             XCTAssertThrowsError(try MP3Exporter.export(inputs: [input], to: destination,
                                                          executable: URL(fileURLWithPath: command)))
+            XCTAssertThrowsError(try MP3Exporter.exportAutomatically(
+                inputs: [input], directory: directory, title: "existing", executable: URL(fileURLWithPath: command)))
+        }
+        XCTAssertThrowsError(try MP3Exporter.exportAutomatically(
+            inputs: [input], directory: directory.appendingPathComponent("missing"), title: "会議", executable: missing)) {
+            XCTAssertEqual($0 as? MP3Exporter.Failure, .saving)
         }
         XCTAssertEqual(try Data(contentsOf: source), original)
         XCTAssertEqual(try Data(contentsOf: destination), existing)
@@ -44,7 +61,7 @@ final class MP3ExporterTests: XCTestCase {
                        ["existing.mp3", "system.wav"])
     }
 
-    func testFFmpegRoundTripSingleTrackAndOffsetMix() throws {
+    func testFFmpegRoundTripSingleTrackAndOffsetMix() async throws {
         let candidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
         guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw XCTSkip("FFmpeg が未導入のため MP3 結合テストを省略します。")
@@ -76,8 +93,18 @@ final class MP3ExporterTests: XCTestCase {
         XCTAssertTrue((3_200...3_776).contains(single.count), "Single: \(single.count) samples")
         XCTAssertTrue(single.contains { abs(Int($0) - 128) > 4 })
 
-        try MP3Exporter.export(inputs: [system, microphone], to: mp3, executable: executable)
-        try run(["-f", "mp3", "-i", mp3.path, "-f", "u8", decoded.path])
+        let previousSingle = try Data(contentsOf: mp3)
+        let mix = [system, microphone]
+        async let one = MP3Exporter.exportAutomatically(inputs: mix, directory: directory,
+                                                        title: "会議 & 記録.MP3", executable: executable)
+        async let two = MP3Exporter.exportAutomatically(inputs: mix, directory: directory,
+                                                        title: "会議 & 記録", executable: executable)
+        let saved = try await [one, two]
+        XCTAssertEqual(saved.map(\.lastPathComponent).sorted(), ["会議 & 記録 (2).mp3", "会議 & 記録 (3).mp3"])
+        XCTAssertEqual(try Data(contentsOf: mp3), previousSingle)
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertFalse(files.contains { $0.hasPrefix(".LocalScribe-") })
+        try run(["-f", "mp3", "-i", saved[0].path, "-f", "u8", decoded.path])
         let samples = try Data(contentsOf: decoded)
         // 200 ms of tone, 200 ms of silence, and 200 ms of tone. Avoid codec transitions.
         XCTAssertTrue((9_600...10_176).contains(samples.count), "Mix: \(samples.count) samples")
@@ -90,7 +117,10 @@ final class MP3ExporterTests: XCTestCase {
         XCTAssertTrue(samples[4_000..<5_600].allSatisfy { abs(Int($0) - 128) <= 1 })
         XCTAssertTrue(samples[7_200..<8_800].contains { abs(Int($0) - 128) > 4 })
 
+        // Manual save may still replace the selected file after explicit confirmation.
+        try MP3Exporter.export(inputs: mix, to: mp3, executable: executable)
         let previousMP3 = try Data(contentsOf: mp3)
+        XCTAssertNotEqual(previousMP3, previousSingle)
         try Data(repeating: 0, count: 512).write(to: second)
         XCTAssertThrowsError(try MP3Exporter.export(inputs: [system, microphone], to: mp3, executable: executable))
         XCTAssertEqual(try Data(contentsOf: mp3), previousMP3)
