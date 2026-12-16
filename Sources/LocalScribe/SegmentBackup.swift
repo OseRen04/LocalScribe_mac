@@ -18,6 +18,7 @@ final class SegmentBackup: @unchecked Sendable {
     private struct Chunk: @unchecked Sendable { let buffer: AVAudioPCMBuffer }
 
     private var file: AVAudioFile?
+    private var stagedFrames: AVAudioFramePosition = 0
     private var staging: URL?
     private let lock = NSLock()
     private var completed = 0
@@ -67,7 +68,9 @@ final class SegmentBackup: @unchecked Sendable {
                 do {
                     try autoreleasepool {
                         if file == nil { try openSegment() }
-                        try file?.write(from: chunk.buffer)
+                        guard let file else { throw CocoaError(.fileWriteUnknown) }
+                        try file.write(from: chunk.buffer)
+                        stagedFrames += AVAudioFramePosition(chunk.buffer.frameLength)
                     }
                     if boundary { try publish() }
                 } catch { fail(error.localizedDescription) }
@@ -119,10 +122,23 @@ final class SegmentBackup: @unchecked Sendable {
     }
 
     private func publish() throws {
-        guard let url = staging, let frames = file?.framePosition else { return }
-        file = nil // Close and finalize the header before the file becomes visible.
+        guard let url = staging, file != nil else { return }
+        // Count the PCM we submitted. A writer's position can lag while the
+        // container still has buffered output. Release it before validation.
+        let frames = stagedFrames
+        stagedFrames = 0
+        autoreleasepool {
+            #if compiler(>=6)
+            if #available(macOS 15.0, *) { file?.close() }
+            #endif
+            file = nil
+        }
         let length = try autoreleasepool { try AVAudioFile(forReading: url).length }
-        guard frames > 0, length == frames else { throw CocoaError(.fileWriteUnknown) }
+        guard frames > 0, length == frames else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSLocalizedDescriptionKey: "予備WAVが不完全です（\(length) / \(frames) フレーム）。"
+            ])
+        }
         let number = completed + 1
         let name = source + String(format: "_%03d.wav", number)
         guard warning == nil else { return }

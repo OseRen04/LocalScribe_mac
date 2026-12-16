@@ -68,7 +68,7 @@ public enum MP3Exporter {
         }
     }
 
-    static func filenameStem(_ title: String) -> String {
+    public static func filenameStem(_ title: String) -> String {
         let forbidden = CharacterSet.controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/:\\"))
         let cleaned = title.components(separatedBy: forbidden).joined(separator: "-")
         var name = ""

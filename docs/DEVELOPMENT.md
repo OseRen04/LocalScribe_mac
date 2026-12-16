@@ -32,7 +32,7 @@ whisper.cpp は静的ライブラリと埋め込み Metal ソースでビルド�
 
 `scripts/build-local.sh` は次を順に行います。
 
-1. OS・Swift・エンジン・モデルを確認する。
+1. OS・Swift を確認する。Whisper や FFmpeg がない場合は案内を表示してビルドを続ける。
 2. `swift test` を実行する。失敗した場合は先へ進まない。
 3. `swift build --configuration release --product LocalScribe` を実行する。
 4. `.app` を組み立て、ad-hoc 署名し、署名を検証する。

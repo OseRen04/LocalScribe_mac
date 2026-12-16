@@ -12,7 +12,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: command -v ffmpeg || brew install ffmpeg
+      - name: Prepare FFmpeg and compile
+        run: |
+          (command -v ffmpeg || brew install ffmpeg) &
+          brew_pid=$!
+          xcrun swift build --build-tests
+          wait "$brew_pid"
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
       - run: bash scripts/build-local.sh

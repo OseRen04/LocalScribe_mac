@@ -435,7 +435,7 @@ final class AppModel: ObservableObject {
         panel.allowedContentTypes = [.mp3]
         panel.canCreateDirectories = true
         let suffix = source.map { " - \(sourceLabel($0))" } ?? ""
-        panel.nameFieldStringValue = "\(session.exportTitle)\(suffix).mp3"
+        panel.nameFieldStringValue = "\(MP3Exporter.filenameStem(session.title))\(suffix).mp3"
         guard panel.runModal() == .OK, let destination = panel.url,
               !isBusy, !isTerminating, selectedSessionID == session.id else { return }
 

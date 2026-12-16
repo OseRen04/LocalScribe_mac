@@ -92,10 +92,16 @@ enum BackupRecovery {
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_nlink == 1,
-              (45...Int64(framesPerSegment * 2 + 65_536)).contains(info.st_size),
-              let data = try file.read(upToCount: Int(info.st_size)), data.count == Int(info.st_size),
-              data.starts(with: "RIFF".utf8), data[8..<12].elementsEqual("WAVE".utf8)
+              (45...Int64(framesPerSegment * 2 + 65_536)).contains(info.st_size)
         else { return nil }
+        let byteCount = Int(info.st_size)
+        var data = Data(capacity: byteCount)
+        while data.count < byteCount {
+            guard let block = try file.read(upToCount: min(256 * 1024, byteCount - data.count)),
+                  !block.isEmpty else { return nil }
+            data.append(block)
+        }
+        guard data.starts(with: "RIFF".utf8), data[8..<12].elementsEqual("WAVE".utf8) else { return nil }
         let size = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
         guard Int(UInt32(littleEndian: size)) + 8 == data.count else { return nil }
 
@@ -106,9 +112,17 @@ enum BackupRecovery {
         let format = input.fileFormat
         guard format.commonFormat == .pcmFormatInt16, format.sampleRate == 16_000, format.channelCount == 1,
               input.length > 0, input.length <= framesPerSegment,
-              let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: AVAudioFrameCount(input.length))
+              let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: AVAudioFrameCount(input.length)),
+              let block = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 8192),
+              let target = buffer.int16ChannelData?[0], let samples = block.int16ChannelData?[0]
         else { return nil }
-        try input.read(into: buffer)
-        return buffer.frameLength == input.length ? buffer : nil
+        while buffer.frameLength < buffer.frameCapacity {
+            let count = min(block.frameCapacity, buffer.frameCapacity - buffer.frameLength)
+            try input.read(into: block, frameCount: count)
+            guard block.frameLength > 0 else { return nil }
+            target.advanced(by: Int(buffer.frameLength)).update(from: samples, count: Int(block.frameLength))
+            buffer.frameLength += block.frameLength
+        }
+        return buffer
     }
 }
