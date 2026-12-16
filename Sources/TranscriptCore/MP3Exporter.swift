@@ -5,7 +5,7 @@ import Darwin
 import Glibc
 #endif
 
-/// Synchronous, streaming export. Call from a background task, after the save panel confirms replacement.
+/// Synchronous, streaming export. Call from a background task.
 public enum MP3Exporter {
     public struct Input: Sendable {
         public let url: URL
@@ -36,11 +36,61 @@ public enum MP3Exporter {
         }
     }
 
+    /// The save panel has already confirmed any replacement.
     public static func export(inputs: [Input], to destination: URL, executable: URL) throws {
-        let manager = FileManager.default
         guard destination.isFileURL, destination.pathExtension.lowercased() == "mp3" else {
             throw Failure.destination
         }
+        try encode(inputs: inputs, directory: destination.deletingLastPathComponent(), executable: executable) { output in
+            guard rename(output.path, destination.path) == 0 else { throw Failure.saving }
+        }
+    }
+
+    public static func exportAutomatically(inputs: [Input], directory: URL, title: String, executable: URL) throws -> URL {
+        guard directory.isFileURL, (try? directory.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        else { throw Failure.saving }
+        let name = filenameStem(title)
+        return try encode(inputs: inputs, directory: directory, executable: executable) { output in
+            var index = 1
+            while true {
+                let suffix = index == 1 ? "" : " (\(index))"
+                let destination = directory.appendingPathComponent("\(name)\(suffix).mp3", isDirectory: false)
+                // Claim the name and publish the complete file in one operation, even across app instances.
+                #if canImport(Darwin)
+                let result = renamex_np(output.path, destination.path, UInt32(RENAME_EXCL))
+                #else
+                let result = link(output.path, destination.path)
+                #endif
+                if result == 0 { return destination }
+                guard errno == EEXIST else { throw Failure.saving }
+                index += 1
+            }
+        }
+    }
+
+    static func filenameStem(_ title: String) -> String {
+        let forbidden = CharacterSet.controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/:\\"))
+        let cleaned = title.components(separatedBy: forbidden).joined(separator: "-")
+        var name = ""
+        // Leave room for the extension and collision suffix, including on decomposing filesystems.
+        var remaining = 200
+        for character in cleaned {
+            remaining -= String(character).decomposedStringWithCanonicalMapping.utf8.count
+            guard remaining >= 0 else { break }
+            name.append(character)
+        }
+        let edges = CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)
+        name = name.trimmingCharacters(in: edges)
+        while name.lowercased().hasSuffix(".mp3") {
+            name.removeLast(4)
+            name = name.trimmingCharacters(in: edges)
+        }
+        return name.isEmpty ? "録音" : name
+    }
+
+    private static func encode<T>(inputs: [Input], directory: URL, executable: URL,
+                                  publish: (URL) throws -> T) throws -> T {
+        let manager = FileManager.default
         guard (1...2).contains(inputs.count) else { throw Failure.input }
 
         var arguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n",
@@ -67,8 +117,7 @@ public enum MP3Exporter {
         }
 
         // Stage beside the destination so a failed encode cannot truncate a previous export.
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".LocalScribe-\(UUID().uuidString)", isDirectory: true)
+        let staging = directory.appendingPathComponent(".LocalScribe-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false,
                                     attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: staging) }
@@ -90,6 +139,6 @@ public enum MP3Exporter {
             throw Failure.encoding(process.terminationStatus)
         }
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
-        guard rename(output.path, destination.path) == 0 else { throw Failure.saving }
+        return try publish(output)
     }
 }

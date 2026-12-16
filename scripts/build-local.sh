@@ -13,8 +13,12 @@ case "${1:-}" in
     *) localscribe_fail "使い方: bash scripts/build-local.sh [--open]" ;;
 esac
 [ "$#" -le 1 ] || localscribe_fail "引数が多すぎます。"
-[ -x "$LOCALSCRIBE_CLI_PATH" ] || localscribe_fail "文字起こしエンジンがありません。先に bash Setup.command を実行してください。"
-[ -f "$LOCALSCRIBE_MODEL_PATH" ] || localscribe_fail "標準モデルがありません。先に bash Setup.command を実行してください。"
+if [ ! -x "$LOCALSCRIBE_CLI_PATH" ] || [ ! -f "$LOCALSCRIBE_MODEL_PATH" ]; then
+    printf '録音とMP3保存はWhisperなしでも使えます。ローカル文字起こしには bash Setup.command を実行してください。\n'
+fi
+if [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ] && [ ! -x /opt/local/bin/ffmpeg ]; then
+    printf 'MP3保存にはFFmpegが必要です。Homebrewをお使いの場合は brew install ffmpeg を実行してください。\n'
+fi
 [ ! -d "$LOCALSCRIBE_SUPPORT_DIR/.setup.lock" ] || localscribe_fail "文字起こしエンジンのセットアップが実行中です。完了してから再実行してください。"
 
 INSTALL_PARENT="$HOME/Applications"
@@ -41,7 +45,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 cd "$PROJECT_DIR"
-printf '文字起こし処理のテストを実行します。\n'
+printf '録音・MP3保存・文字起こしのテストを実行します。\n'
 xcrun swift test
 printf 'Mac 用アプリを Release ビルドします。\n'
 xcrun swift build --configuration release --product LocalScribe

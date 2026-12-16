@@ -1,0 +1,19 @@
+name: LocalScribe MP3 and backup verification
+on:
+  push:
+    branches: [verify/localscribe-0.3.0]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: command -v ffmpeg || brew install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+      - run: bash scripts/build-local.sh
+      - run: codesign --verify --strict "$HOME/Applications/LocalScribe.app"
